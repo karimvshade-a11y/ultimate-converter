@@ -1339,7 +1339,14 @@ async fn ocr_pdf(
             "-f", &page_arg, "-l", &page_arg,
             "input.pdf", "page",
         ]);
-        let render = run_cancellable(render_cmd, &req.cancel).await?;
+        // Cancelling mid-page must not discard the pages already read, so
+        // `?` would be wrong here: it would carry Cancelled past the
+        // accumulated text and out of the function before anything is written.
+        let render = match run_cancellable(render_cmd, &req.cancel).await {
+            Ok(out) => out,
+            Err(ConverterError::Cancelled) if pages_done > 0 => break,
+            Err(e) => return Err(e),
+        };
 
         if !render.status.success() {
             if page_no == 1 {
@@ -1374,7 +1381,17 @@ async fn ocr_pdf(
         // No "txt" config argument: .txt is the default output, and that config
         // lives in the system tessdata folder, which a custom dir does not have.
         cmd.args([&page_name, &stem, "-l", &lang]);
-        let out = run_cancellable(cmd, &req.cancel).await?;
+        let out = match run_cancellable(cmd, &req.cancel).await {
+            Ok(out) => out,
+            Err(ConverterError::Cancelled) if pages_done > 0 => {
+                let _ = std::fs::remove_file(&page_png);
+                break;
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&page_png);
+                return Err(e);
+            }
+        };
 
         // Reclaim the page image immediately rather than at the end.
         let _ = std::fs::remove_file(&page_png);

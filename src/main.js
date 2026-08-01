@@ -700,7 +700,15 @@ async function runConversion(job) {
     job.status     = 'done';
     job.percent    = 100;
     job.outputPath = outputPath;
-    showToast(`✅ ${parsePath(job.inputPath).name} converted!`, 'success');
+
+    // Cancelling an OCR run still produces a file containing the pages that
+    // were read, so say that rather than claiming a complete conversion.
+    if (job.cancelRequested) {
+      job.detail = 'stopped early — partial output saved';
+      showToast(`Stopped early — saved what was read of ${parsePath(job.inputPath).name}`, 'info', 5000);
+    } else {
+      showToast(`✅ ${parsePath(job.inputPath).name} converted!`, 'success');
+    }
   } catch (err) {
     const message = String(err);
     // A cancelled job is a user decision, not a failure — don't dress it up
