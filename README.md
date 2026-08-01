@@ -18,7 +18,7 @@
 
 <img src="docs/demo.gif" alt="Converting a screen recording to an animated GIF, entirely offline" width="800" />
 
-<sub><b>This GIF was produced by the app itself</b> — a screen recording converted to GIF using the two-pass palette pipeline described below. 956 frames at 800×450 in 1.4 MB.</sub>
+<sub><b>This GIF was produced by the app itself</b> — a screen recording converted to GIF using the two-pass palette pipeline described below. 956 frames at 800×450 in 1.4 MB.<br>Recorded with <a href="https://github.com/karimvshade-a11y/CyclopsPro">CyclopsPro</a>, my screen capture tool. Neither step touched the internet.</sub>
 
 </div>
 
@@ -233,6 +233,16 @@ Engines stay **optional and modular**. Bundling everything would push the instal
 ## Tech stack
 
 **Rust** (Tauri 2, tokio) for async subprocess orchestration — heavy 4K conversions never block the UI thread. **Vanilla JS and CSS** on the frontend, no framework and no build step. `infer` for magic-byte detection, `which` for engine discovery, `rfd` for native file dialogs.
+
+## Related projects
+
+Part of a set of tools built on the same principle — your data stays on your machine.
+
+| Project | What it does |
+| --- | --- |
+| [CyclopsPro](https://github.com/karimvshade-a11y/CyclopsPro) | High-performance screen capture and live streaming for Windows. Recorded the demo above. |
+| [gari](https://github.com/karimvshade-a11y/gari) | Graph-augmented repository intelligence — a fully offline AI software engineering workspace. |
+| [AgeCraft](https://github.com/karimvshade-a11y/AgeCraft) | Local, private face re-aging for photos and video. |
 
 ## Contributing
 
