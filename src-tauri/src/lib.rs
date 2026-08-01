@@ -220,6 +220,14 @@ async fn get_ocr_languages() -> Vec<String> {
     converter::list_ocr_languages()
 }
 
+/// Where to drop a `.traineddata` file so this app will find it.
+#[tauri::command]
+async fn ocr_language_folder() -> String {
+    converter::recommended_tessdata_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
 /// Open a folder in Explorer (Windows) / Finder (macOS) / Nautilus (Linux).
 #[tauri::command]
 async fn open_folder(path: String) -> Result<(), String> {
@@ -347,6 +355,7 @@ pub fn run() {
             cancel_all_jobs,
             get_engine_status,
             get_ocr_languages,
+            ocr_language_folder,
             open_folder,
             open_url,
         ])

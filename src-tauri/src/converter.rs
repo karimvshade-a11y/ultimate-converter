@@ -25,6 +25,9 @@ pub enum ConverterError {
     Io(#[from] std::io::Error),
 }
 
+/// Must match `identifier` in tauri.conf.json — it names the app's data folder.
+pub const APP_IDENTIFIER: &str = "com.karim40.ultimate-converter";
+
 // ── Cancellation ──────────────────────────────────────────
 
 /// Cooperative cancellation for a running job.
@@ -619,16 +622,63 @@ pub fn find_pdftoppm() -> Option<String> {
 /// A user-writable language directory, so adding a language pack does not
 /// require administrator rights to write into Program Files.
 pub fn user_tessdata_dir() -> Option<PathBuf> {
-    let local = std::env::var("LOCALAPPDATA").ok()?;
-    let dir = PathBuf::from(local).join(r"UltimateConverter\tessdata");
-    let has_langs = std::fs::read_dir(&dir)
+    user_tessdata_candidates().into_iter().find(|d| dir_has_traineddata(d))
+}
+
+/// Every place a user-installed language pack might live. LOCALAPPDATA is the
+/// normal answer, but it is not guaranteed to be set in every process
+/// environment, so USERPROFILE gives a second route to the same folder.
+fn user_tessdata_candidates() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        // The app's own data directory, named after the bundle identifier.
+        // Preferred because it is the one folder the app is guaranteed to be
+        // able to read: a hand-made folder alongside it proved invisible to the
+        // app process even though the shell could see it.
+        dirs.push(
+            PathBuf::from(&local)
+                .join(APP_IDENTIFIER)
+                .join("tessdata"),
+        );
+        dirs.push(PathBuf::from(&local).join("UltimateConverter").join("tessdata"));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        dirs.push(
+            PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("UltimateConverter")
+                .join("tessdata"),
+        );
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        dirs.push(
+            PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join(APP_IDENTIFIER)
+                .join("tessdata"),
+        );
+    }
+
+    dirs
+}
+
+fn dir_has_traineddata(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
         .map(|entries| {
             entries.flatten().any(|e| {
                 e.path().extension().and_then(|x| x.to_str()) == Some("traineddata")
             })
         })
-        .unwrap_or(false);
-    has_langs.then_some(dir)
+        .unwrap_or(false)
+}
+
+/// The folder this app looks in for language packs — shown to the user so
+/// adding a language does not require guessing where it goes.
+pub fn recommended_tessdata_dir() -> Option<PathBuf> {
+    user_tessdata_dir().or_else(|| user_tessdata_candidates().into_iter().next())
 }
 
 pub fn find_tesseract() -> Option<String> {
@@ -1404,10 +1454,13 @@ async fn ocr_pdf(
                 return Err(ConverterError::Failed {
                     code:   out.status.code().unwrap_or(-1),
                     stderr: format!(
-                        "Tesseract has no '{}' language pack. Drop {}.traineddata into \
-                         %LOCALAPPDATA%\\UltimateConverter\\tessdata — that folder needs no \
-                         administrator rights.",
-                        lang, lang
+                        "Tesseract has no '{}' language pack. Drop {}.traineddata into {} \
+                         — that folder needs no administrator rights.",
+                        lang,
+                        lang,
+                        recommended_tessdata_dir()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "the app's tessdata folder".into())
                     ),
                 });
             }

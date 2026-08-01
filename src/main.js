@@ -219,7 +219,7 @@ const ENGINE_INFO = [
     key: 'tesseract',
     name: 'Tesseract OCR',
     icon: '🔍',
-    description: 'Reads text from scanned PDFs that contain no text layer. Runs fully offline. Needs one language pack per script — add .traineddata files to %LOCALAPPDATA%\\UltimateConverter\\tessdata (no admin needed).',
+    description: 'Reads text from scanned PDFs that contain no text layer. Runs fully offline. Needs one language pack per script — the Settings page shows exactly which folder to drop .traineddata files into (no admin needed).',
     formats: 'Scanned PDF → TXT',
     installUrl: 'https://github.com/UB-Mannheim/tesseract/wiki',
   },
@@ -970,9 +970,12 @@ async function loadOcrLanguages() {
   }
   select.value = state.ocrLang;
 
+  let folder = '';
+  try { folder = await invoke('ocr_language_folder'); } catch { /* best effort */ }
+
   hint.textContent = state.ocrLanguages.length === 1
-    ? 'Only one language pack installed. Add more .traineddata files to Tesseract\'s tessdata folder.'
-    : `${state.ocrLanguages.length} language packs installed.`;
+    ? `Only one language pack installed. Add more .traineddata files to ${folder || 'the app tessdata folder'}.`
+    : `${state.ocrLanguages.length} language packs installed${folder ? ` — add more in ${folder}` : ''}.`;
 }
 
 document.getElementById('ocr-lang-select').addEventListener('change', (e) => {
