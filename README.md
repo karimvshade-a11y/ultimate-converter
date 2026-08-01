@@ -14,6 +14,12 @@
 
 [Why](#why-this-exists) · [Features](#features) · [Architecture](#architecture) · [Engineering](#engineering-highlights) · [Install](#installation) · [Roadmap](#roadmap)
 
+<br>
+
+<img src="docs/demo.gif" alt="Converting a screen recording to an animated GIF, entirely offline" width="800" />
+
+<sub><b>This GIF was produced by the app itself</b> — a screen recording converted to GIF using the two-pass palette pipeline described below. 956 frames at 800×450 in 1.4 MB.</sub>
+
 </div>
 
 ---
