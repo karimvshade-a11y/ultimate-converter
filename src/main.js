@@ -123,11 +123,33 @@ const OPTIONS_BY_FORMAT = {
   pdf: [], docx: [], txt: [],
 };
 
-function getOptionSpecs(category, outputFormat) {
+/* The language a scanned page is printed in cannot be guessed from the file,
+   and getting it wrong produces confident gibberish rather than an error — so
+   it belongs next to the conversion, not buried in Settings. Choices come from
+   the language packs Tesseract actually has. */
+function ocrLanguageOption() {
+  const installed = state.ocrLanguages.length ? state.ocrLanguages : ['eng'];
+  return {
+    key: 'ocrLang',
+    label: 'Scanned text language',
+    type: 'select',
+    default: installed.includes(state.ocrLang) ? state.ocrLang : installed[0],
+    choices: installed.map(code => ({
+      value: code,
+      label: OCR_LANG_NAMES[code] || code,
+    })),
+  };
+}
+
+function getOptionSpecs(category, outputFormat, ext) {
   // GIF is two different jobs depending on the source: an animation built by
   // FFmpeg from video, or a single still converted by ImageMagick.
   if (outputFormat === 'gif') {
     return category === 'video' ? GIF_OPTS : IMAGE_OPTS;
+  }
+  // A PDF becoming text may need OCR, and only the user knows the language.
+  if (ext === 'pdf' && outputFormat === 'txt') {
+    return [ocrLanguageOption()];
   }
   const specs = OPTIONS_BY_FORMAT[outputFormat];
   if (specs) return specs;
@@ -139,7 +161,7 @@ function getOptionSpecs(category, outputFormat) {
 
 /** Option values for a file, defaults filled in for anything unset. */
 function resolveOptions(file) {
-  const specs  = getOptionSpecs(file.category, file.outputFormat);
+  const specs  = getOptionSpecs(file.category, file.outputFormat, file.ext);
   const values = {};
   for (const spec of specs) {
     const current = file.options?.[spec.key];
@@ -426,7 +448,7 @@ function buildFileItem(file) {
 /** Build the option controls for a file's current target format. */
 function renderOptionControls(itemEl, file) {
   const host  = itemEl.querySelector('.file-item-options');
-  const specs = getOptionSpecs(file.category, file.outputFormat);
+  const specs = getOptionSpecs(file.category, file.outputFormat, file.ext);
   const values = resolveOptions(file);
 
   // Drop values that no longer apply, so a stale option can't reach the backend.
@@ -695,7 +717,8 @@ async function runConversion(job) {
         Object.entries(job.options || {}).map(([k, v]) => [k, String(v)])
       ),
       jobId:        job.id,
-      ocrLang:      state.ocrLang,
+      // Per-file choice wins; the Settings value is only the default.
+      ocrLang:      job.options?.ocrLang || state.ocrLang,
     });
     job.status     = 'done';
     job.percent    = 100;
@@ -897,7 +920,7 @@ qualitySlider.addEventListener('input', () => {
   qualityDisplay.textContent = state.defaultQuality;
   // Apply to queued files that still expose a quality control.
   state.files.forEach(f => {
-    const hasQuality = getOptionSpecs(f.category, f.outputFormat).some(s => s.key === 'quality');
+    const hasQuality = getOptionSpecs(f.category, f.outputFormat, f.ext).some(s => s.key === 'quality');
     if (hasQuality) f.options = { ...f.options, quality: state.defaultQuality };
   });
   renderFileList();
@@ -954,6 +977,12 @@ async function loadOcrLanguages() {
 
 document.getElementById('ocr-lang-select').addEventListener('change', (e) => {
   state.ocrLang = e.target.value;
+  // Apply to files already queued that expose the same choice.
+  state.files.forEach(f => {
+    const hasOcr = getOptionSpecs(f.category, f.outputFormat, f.ext).some(s => s.key === 'ocrLang');
+    if (hasOcr) f.options = { ...f.options, ocrLang: state.ocrLang };
+  });
+  renderFileList();
 });
 
 // ── Init ─────────────────────────────────────────────────
