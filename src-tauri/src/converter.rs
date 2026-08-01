@@ -1,4 +1,5 @@
 use infer;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -61,10 +62,37 @@ fn emit_progress_detail(
 pub struct ConversionRequest {
     pub input:    PathBuf,
     pub output:   PathBuf,
-    pub quality:  Option<u8>,
     pub job_id:   String,
     /// Tesseract language code(s) for OCR, e.g. "ara" or "ara+eng".
     pub ocr_lang: Option<String>,
+    /// Format-specific settings, declared by the frontend schema. Kept as a
+    /// flat string map so adding an option needs no signature change here.
+    pub options:  HashMap<String, String>,
+}
+
+impl ConversionRequest {
+    pub fn opt(&self, key: &str) -> Option<&str> {
+        self.options.get(key).map(String::as_str)
+    }
+
+    pub fn opt_u8(&self, key: &str, fallback: u8) -> u8 {
+        self.opt(key)
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(fallback)
+    }
+
+    pub fn opt_bool(&self, key: &str) -> bool {
+        matches!(self.opt(key), Some("true") | Some("1"))
+    }
+
+    /// A select whose value must be one of `allowed` — anything else is
+    /// discarded rather than passed to an engine's command line.
+    pub fn opt_choice<'a>(&'a self, key: &str, allowed: &[&'a str], fallback: &'a str) -> &'a str {
+        match self.opt(key) {
+            Some(v) => allowed.iter().find(|a| **a == v).copied().unwrap_or(fallback),
+            None => fallback,
+        }
+    }
 }
 
 // ── Entry point ───────────────────────────────────────────
@@ -154,6 +182,84 @@ pub async fn convert(
 
     emit_progress(&app, &req.job_id, 100.0, "done");
     Ok(())
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    fn req_with(pairs: &[(&str, &str)]) -> ConversionRequest {
+        ConversionRequest {
+            input:    PathBuf::from("in.mp4"),
+            output:   PathBuf::from("out.mp4"),
+            job_id:   "test".into(),
+            ocr_lang: None,
+            options:  pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn missing_options_fall_back_to_defaults() {
+        let req = req_with(&[]);
+        assert_eq!(req.opt_u8("quality", 90), 90);
+        assert!(!req.opt_bool("mute"));
+        assert_eq!(req.opt_choice("preset", &["fast", "medium"], "medium"), "medium");
+    }
+
+    #[test]
+    fn values_arrive_as_strings_and_are_parsed() {
+        let req = req_with(&[("quality", "42"), ("mute", "true"), ("preset", "fast")]);
+        assert_eq!(req.opt_u8("quality", 90), 42);
+        assert!(req.opt_bool("mute"));
+        assert_eq!(req.opt_choice("preset", &["fast", "medium"], "medium"), "fast");
+    }
+
+    /// Option values reach engine command lines, so anything not on the
+    /// allow-list must be discarded rather than passed through.
+    #[test]
+    fn unexpected_choice_values_are_rejected() {
+        let req = req_with(&[("preset", "medium; rm -rf /")]);
+        assert_eq!(req.opt_choice("preset", &["fast", "medium"], "medium"), "medium");
+
+        let junk = req_with(&[("quality", "not-a-number")]);
+        assert_eq!(junk.opt_u8("quality", 90), 90);
+    }
+
+    #[test]
+    fn quality_maps_onto_crf_and_a_slower_preset_is_honoured() {
+        let hi = req_with(&[("quality", "90"), ("preset", "slow")]);
+        let args = encoding_args("mp4", &hi);
+        let crf = args.iter().position(|a| a == "-crf").map(|i| args[i + 1].clone());
+        assert_eq!(crf.as_deref(), Some("16"), "quality 90 should map to CRF 16");
+        assert!(args.windows(2).any(|w| w[0] == "-preset" && w[1] == "slow"));
+    }
+
+    #[test]
+    fn scale_and_mute_reach_the_command_line() {
+        let req  = req_with(&[("scale", "720"), ("mute", "true")]);
+        let args = encoding_args("mp4", &req);
+        assert!(args.iter().any(|a| a.contains("scale=-2:min(720")), "got {:?}", args);
+        assert!(args.iter().any(|a| a == "-an"));
+    }
+
+    #[test]
+    fn lossless_audio_ignores_bitrate() {
+        let req  = req_with(&[("abr", "320")]);
+        let args = encoding_args("flac", &req);
+        assert!(!args.iter().any(|a| a == "-b:a"), "FLAC must not take a bitrate");
+    }
+
+    #[test]
+    fn opus_bitrate_stays_within_the_codec_limit() {
+        // libopus refuses anything above 256 kbit/s outright.
+        let req  = req_with(&[("abr", "320")]);
+        let args = encoding_args("opus", &req);
+        let bitrate = args.iter().position(|a| a == "-b:a").map(|i| args[i + 1].clone());
+        assert_eq!(bitrate.as_deref(), Some("256k"));
+    }
 }
 
 #[cfg(test)]
@@ -418,14 +524,33 @@ async fn convert_image(
 
     emit_progress(app, &req.job_id, 20.0, "converting");
 
-    let quality = req.quality.unwrap_or(90).to_string();
-    let output  = Command::new(&magick)
-        .arg(req.input.to_string_lossy().as_ref())
-        .arg("-quality")
-        .arg(&quality)
-        .arg(req.output.to_string_lossy().as_ref())
-        .output()
-        .await?;
+    let mut args: Vec<String> = vec![req.input.to_string_lossy().to_string()];
+
+    args.push("-quality".into());
+    args.push(req.opt_u8("quality", 90).clamp(1, 100).to_string());
+
+    // "50" means half size; "1920" means fit inside that width. `>` keeps
+    // ImageMagick from upscaling anything already smaller.
+    match req.opt("resize") {
+        Some("original") | None => {}
+        Some(v) if v.chars().all(|c| c.is_ascii_digit()) && !v.is_empty() => {
+            args.push("-resize".into());
+            args.push(match v {
+                "25" | "50" | "75" => format!("{}%", v),
+                width => format!("{}x{}>", width, width),
+            });
+        }
+        Some(_) => {}
+    }
+
+    // Drops EXIF, including GPS coordinates — a privacy win, not just bytes.
+    if req.opt_bool("strip") {
+        args.push("-strip".into());
+    }
+
+    args.push(req.output.to_string_lossy().to_string());
+
+    let output = Command::new(&magick).args(&args).output().await?;
 
     emit_progress(app, &req.job_id, 90.0, "converting");
 
@@ -470,46 +595,69 @@ async fn get_media_duration(path: &str) -> Option<f64> {
 ///
 /// Codec choice is container-driven, not one-size-fits-all: putting H.264 in a
 /// .webm produces a file nothing will play.
-fn encoding_args(out_ext: &str, quality: Option<u8>) -> Vec<String> {
-    let q = quality.unwrap_or(90).clamp(1, 100) as f32;
+fn encoding_args(out_ext: &str, req: &ConversionRequest) -> Vec<String> {
+    let q = req.opt_u8("quality", 90).clamp(1, 100) as f32;
 
     let crf = (30.0 - (q / 100.0) * 16.0).round() as i32;
-    let abr = (128.0 + (q / 100.0) * 192.0).round().clamp(64.0, 320.0) as i32;
+
+    // Audio targets carry an explicit bitrate; video derives one from quality.
+    let abr = match req.opt("abr").and_then(|v| v.parse::<i32>().ok()) {
+        Some(v) => v.clamp(64, 320),
+        None => (128.0 + (q / 100.0) * 192.0).round().clamp(64.0, 320.0) as i32,
+    };
     // libopus rejects anything above 256 kbit/s outright rather than clamping.
     let abr_opus = abr.min(256);
 
+    let preset = req.opt_choice("preset", &["veryfast", "fast", "medium", "slow"], "medium");
+
     let s = |v: &str| v.to_string();
 
+    // Scale to a target height, keeping aspect ratio. -2 keeps the width even,
+    // which H.264 requires; `min(iw,...)` avoids upscaling smaller sources.
+    let mut extra: Vec<String> = Vec::new();
+    if let Some(h) = req.opt("scale").and_then(|v| v.parse::<u32>().ok()) {
+        extra.push(s("-vf"));
+        extra.push(format!("scale=-2:min({}\\,ih)", h));
+    }
+    if req.opt_bool("mute") {
+        extra.push(s("-an"));
+    }
+
+    let with_extra = |mut base: Vec<String>| -> Vec<String> {
+        base.extend(extra.iter().cloned());
+        base
+    };
+
     match out_ext {
-        "mp4" | "m4v" | "mov" => vec![
+        "mp4" | "m4v" | "mov" => with_extra(vec![
             s("-c:v"), s("libx264"), s("-crf"), crf.to_string(),
-            s("-preset"), s("medium"), s("-pix_fmt"), s("yuv420p"),
+            s("-preset"), s(preset), s("-pix_fmt"), s("yuv420p"),
             s("-c:a"), s("aac"), s("-b:a"), format!("{}k", abr),
             // Lets the file start playing before it is fully downloaded.
             s("-movflags"), s("+faststart"),
-        ],
-        "mkv" => vec![
+        ]),
+        "mkv" => with_extra(vec![
             s("-c:v"), s("libx264"), s("-crf"), crf.to_string(),
-            s("-preset"), s("medium"), s("-pix_fmt"), s("yuv420p"),
+            s("-preset"), s(preset), s("-pix_fmt"), s("yuv420p"),
             s("-c:a"), s("aac"), s("-b:a"), format!("{}k", abr),
-        ],
-        "webm" => vec![
+        ]),
+        "webm" => with_extra(vec![
             s("-c:v"), s("libvpx-vp9"), s("-crf"), crf.to_string(), s("-b:v"), s("0"),
             s("-c:a"), s("libopus"), s("-b:a"), format!("{}k", abr_opus),
-        ],
-        "avi" => vec![
+        ]),
+        "avi" => with_extra(vec![
             s("-c:v"), s("mpeg4"), s("-vtag"), s("xvid"), s("-qscale:v"), s("3"),
             s("-c:a"), s("libmp3lame"), s("-q:a"), s("2"),
-        ],
-        // Audio-only targets: drop the video stream and use the best the
-        // format supports. FLAC and WAV are lossless, so quality does not apply.
-        "mp3"         => vec![s("-vn"), s("-c:a"), s("libmp3lame"), s("-q:a"), s("0")],
+        ]),
+        // Audio-only targets: drop the video stream. FLAC and WAV are lossless,
+        // so bitrate does not apply to them.
+        "mp3"         => vec![s("-vn"), s("-c:a"), s("libmp3lame"), s("-b:a"), format!("{}k", abr)],
         "m4a" | "aac" => vec![s("-vn"), s("-c:a"), s("aac"), s("-b:a"), format!("{}k", abr)],
-        "ogg"         => vec![s("-vn"), s("-c:a"), s("libvorbis"), s("-q:a"), s("7")],
+        "ogg"         => vec![s("-vn"), s("-c:a"), s("libvorbis"), s("-b:a"), format!("{}k", abr)],
         "opus"        => vec![s("-vn"), s("-c:a"), s("libopus"), s("-b:a"), format!("{}k", abr_opus)],
         "flac"        => vec![s("-vn"), s("-c:a"), s("flac")],
         "wav"         => vec![s("-vn"), s("-c:a"), s("pcm_s16le")],
-        _ => vec![],
+        _ => with_extra(vec![]),
     }
 }
 
@@ -546,7 +694,7 @@ async fn convert_ffmpeg(
         "-i".into(),
         input_str.clone(),
     ];
-    args.extend(encoding_args(&out_ext, req.quality));
+    args.extend(encoding_args(&out_ext, req));
     args.push(output_str.clone());
 
     // Run FFmpeg with -progress pipe:1 so we can parse out_time_us

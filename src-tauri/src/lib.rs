@@ -70,9 +70,9 @@ async fn convert_file(
     input: String,
     output_format: String,
     output_dir: Option<String>,
-    quality: Option<u8>,
     job_id: String,
     ocr_lang: Option<String>,
+    options: Option<std::collections::HashMap<String, String>>,
 ) -> Result<String, String> {
     let input_path = PathBuf::from(&input);
 
@@ -104,9 +104,9 @@ async fn convert_file(
     let req = ConversionRequest {
         input:  input_path,
         output: output_path.clone(),
-        quality,
         job_id: job_id.clone(),
         ocr_lang,
+        options: options.unwrap_or_default(),
     };
 
     converter::convert(app, req)

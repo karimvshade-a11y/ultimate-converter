@@ -322,18 +322,69 @@ input, select { font-family: inherit; }
    ══════════════════════════════════════════════════ */
 #file-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 20px; }
 
+/* Two rows: the file and its target on top, the format's own options below.
+   The options row spans the full width and wraps, so an engine can declare
+   several controls without the layout needing to know about them. */
 .file-item {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto 1fr auto auto;
   align-items: center;
   gap: 12px;
   padding: 12px 14px;
   background: var(--card-bg);
   border: 1px solid var(--border);
   border-radius: var(--r);
-  transition: all var(--ease);
+  transition: border-color var(--ease), background var(--ease);
   animation: slide-in 0.2s ease both;
 }
 .file-item:hover { border-color: var(--border-mid); background: var(--card-hover); }
+
+.file-item-options {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  padding-top: 10px;
+  margin-top: 2px;
+  border-top: 1px solid var(--border);
+}
+
+.opt {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--t3);
+  cursor: pointer;
+}
+.opt-label { white-space: nowrap; }
+
+.opt-range input[type="range"] { width: 96px; }
+.opt-value {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--t2);
+  min-width: 24px;
+  text-align: right;
+}
+
+.opt-select {
+  background: var(--input-bg, rgba(255,255,255,0.04));
+  color: var(--t1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  padding: 3px 6px;
+  font-size: 11.5px;
+}
+.opt-select:hover { border-color: var(--border-mid); }
+
+.opt-toggle input[type="checkbox"] {
+  width: 13px;
+  height: 13px;
+  accent-color: var(--accent, #6d5df6);
+  cursor: pointer;
+}
 
 @keyframes slide-in {
   from { opacity: 0; transform: translateX(-8px); }

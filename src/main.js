@@ -18,6 +18,109 @@ const FORMAT_OPTIONS = {
   document: ['pdf','docx','txt'],
 };
 
+/* ── Conversion options schema ──────────────────────────────
+   Every option a format supports is declared here, and the UI builds itself
+   from it. Adding an engine means adding entries to this table plus a reader
+   on the Rust side — not another special case in buildFileItem().
+
+   Each spec: { key, label, type, ... , default }
+     range  — min, max, step, unit
+     select — choices: [{ value, label }]
+     toggle — boolean
+
+   Values are sent to the backend as a flat string map, so a new option needs
+   no IPC signature change. */
+
+const RESIZE_CHOICES = [
+  { value: 'original', label: 'Original size' },
+  { value: '75',       label: '75%' },
+  { value: '50',       label: '50%' },
+  { value: '25',       label: '25%' },
+  { value: '1920',     label: 'Fit 1920px' },
+  { value: '1280',     label: 'Fit 1280px' },
+  { value: '640',      label: 'Fit 640px' },
+];
+
+const SCALE_CHOICES = [
+  { value: 'original', label: 'Original' },
+  { value: '2160',     label: '4K (2160p)' },
+  { value: '1080',     label: '1080p' },
+  { value: '720',      label: '720p' },
+  { value: '480',      label: '480p' },
+];
+
+// Slower presets buy smaller files at the same visual quality.
+const PRESET_CHOICES = [
+  { value: 'veryfast', label: 'Very fast' },
+  { value: 'fast',     label: 'Fast' },
+  { value: 'medium',   label: 'Balanced' },
+  { value: 'slow',     label: 'Slow (smaller)' },
+];
+
+const AUDIO_BITRATE_CHOICES = [
+  { value: '320', label: '320 kbps' },
+  { value: '256', label: '256 kbps' },
+  { value: '192', label: '192 kbps' },
+  { value: '128', label: '128 kbps' },
+];
+
+const QUALITY_OPT = {
+  key: 'quality', label: 'Quality', type: 'range',
+  min: 1, max: 100, step: 1, default: 90,
+};
+
+const IMAGE_OPTS = [
+  QUALITY_OPT,
+  { key: 'resize', label: 'Resize', type: 'select', choices: RESIZE_CHOICES, default: 'original' },
+  // Strips EXIF, including GPS coordinates and camera serial numbers.
+  { key: 'strip', label: 'Remove metadata', type: 'toggle', default: false },
+];
+
+const VIDEO_OPTS = [
+  QUALITY_OPT,
+  { key: 'scale',  label: 'Resolution', type: 'select', choices: SCALE_CHOICES,  default: 'original' },
+  { key: 'preset', label: 'Encoding',   type: 'select', choices: PRESET_CHOICES, default: 'medium' },
+  { key: 'mute',   label: 'Remove audio', type: 'toggle', default: false },
+];
+
+const LOSSY_AUDIO_OPTS = [
+  { key: 'abr', label: 'Bitrate', type: 'select', choices: AUDIO_BITRATE_CHOICES, default: '256' },
+];
+
+// Lossless targets deliberately expose nothing — a quality slider there would
+// be a lie.
+const OPTIONS_BY_FORMAT = {
+  png: [IMAGE_OPTS[1], IMAGE_OPTS[2]], // PNG is lossless: resize and strip only
+  jpg: IMAGE_OPTS, webp: IMAGE_OPTS, tiff: IMAGE_OPTS, bmp: IMAGE_OPTS, gif: IMAGE_OPTS,
+
+  mp4: VIDEO_OPTS, mkv: VIDEO_OPTS, mov: VIDEO_OPTS, webm: VIDEO_OPTS, avi: VIDEO_OPTS,
+
+  mp3: LOSSY_AUDIO_OPTS, aac: LOSSY_AUDIO_OPTS, m4a: LOSSY_AUDIO_OPTS, ogg: LOSSY_AUDIO_OPTS,
+  flac: [], wav: [],
+
+  pdf: [], docx: [], txt: [],
+};
+
+function getOptionSpecs(category, outputFormat) {
+  const specs = OPTIONS_BY_FORMAT[outputFormat];
+  if (specs) return specs;
+  // Unknown target: fall back to whatever the category generally supports.
+  if (category === 'image') return IMAGE_OPTS;
+  if (category === 'video') return VIDEO_OPTS;
+  return [];
+}
+
+/** Option values for a file, defaults filled in for anything unset. */
+function resolveOptions(file) {
+  const specs  = getOptionSpecs(file.category, file.outputFormat);
+  const values = {};
+  for (const spec of specs) {
+    const current = file.options?.[spec.key];
+    values[spec.key] = current !== undefined ? current : spec.default;
+  }
+  return values;
+}
+
 const CATEGORY_ICONS = {
   image: '🖼️', video: '🎬', audio: '🎵', document: '📄', unknown: '📎',
 };
@@ -210,7 +313,7 @@ function handleFilePaths(paths) {
       ext,
       category,
       outputFormat: getDefaultOutputFormat(category, ext),
-      quality:      state.defaultQuality,
+      options:      { quality: state.defaultQuality },
     });
   }
 
@@ -254,17 +357,6 @@ function buildFileItem(file) {
 
   const safeName = esc(file.name);
 
-  // Images and video both map this onto real encoder quality. Audio targets use
-  // format-appropriate defaults instead, so no slider there.
-  const showQuality = file.category === 'image' || file.category === 'video';
-
-  const qualityControls = showQuality ? `
-    <div class="quality-mini-wrap">
-      <input type="range" class="quality-mini" min="1" max="100" value="${Number(file.quality)}" aria-label="Quality for ${safeName}">
-      <span class="quality-mini-val">${Number(file.quality)}</span>
-    </div>
-  ` : '';
-
   div.innerHTML = `
     <div class="file-item-icon">${icon}</div>
     <div class="file-item-info">
@@ -275,26 +367,22 @@ function buildFileItem(file) {
       <select class="format-select" aria-label="Output format for ${safeName}">
         ${formats.map(f => `<option value="${esc(f)}"${f === file.outputFormat ? ' selected' : ''}>${esc(f.toUpperCase())}</option>`).join('')}
       </select>
-      ${qualityControls}
     </div>
     <button class="remove-file-btn" aria-label="Remove ${safeName}">
       <svg viewBox="0 0 20 20" fill="currentColor" width="14" height="14">
         <path fill-rule="evenodd" d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z" clip-rule="evenodd"/>
       </svg>
     </button>
+    <div class="file-item-options"></div>
   `;
+
+  renderOptionControls(div, file);
 
   div.querySelector('.format-select').addEventListener('change', (e) => {
     file.outputFormat = e.target.value;
+    // A different target exposes a different set of options.
+    renderOptionControls(div, file);
   });
-
-  const qualityInput = div.querySelector('.quality-mini');
-  if (qualityInput) {
-    qualityInput.addEventListener('input', (e) => {
-      file.quality = parseInt(e.target.value, 10);
-      div.querySelector('.quality-mini-val').textContent = file.quality;
-    });
-  }
 
   div.querySelector('.remove-file-btn').addEventListener('click', () => {
     state.files = state.files.filter(f => f.id !== file.id);
@@ -302,6 +390,69 @@ function buildFileItem(file) {
   });
 
   return div;
+}
+
+/** Build the option controls for a file's current target format. */
+function renderOptionControls(itemEl, file) {
+  const host  = itemEl.querySelector('.file-item-options');
+  const specs = getOptionSpecs(file.category, file.outputFormat);
+  const values = resolveOptions(file);
+
+  // Drop values that no longer apply, so a stale option can't reach the backend.
+  file.options = { ...values };
+
+  host.innerHTML = '';
+  if (specs.length === 0) {
+    host.style.display = 'none';
+    return;
+  }
+  host.style.display = 'flex';
+
+  for (const spec of specs) {
+    host.appendChild(buildOptionControl(spec, file, values[spec.key]));
+  }
+}
+
+function buildOptionControl(spec, file, value) {
+  const wrap = document.createElement('label');
+  wrap.className = `opt opt-${esc(spec.type)}`;
+
+  const id = `opt-${file.id}-${spec.key}`;
+
+  if (spec.type === 'range') {
+    wrap.innerHTML = `
+      <span class="opt-label">${esc(spec.label)}</span>
+      <input type="range" id="${esc(id)}" min="${Number(spec.min)}" max="${Number(spec.max)}"
+             step="${Number(spec.step)}" value="${Number(value)}">
+      <span class="opt-value">${Number(value)}</span>
+    `;
+    const input = wrap.querySelector('input');
+    const out   = wrap.querySelector('.opt-value');
+    input.addEventListener('input', () => {
+      file.options[spec.key] = parseInt(input.value, 10);
+      out.textContent = input.value;
+    });
+  } else if (spec.type === 'select') {
+    wrap.innerHTML = `
+      <span class="opt-label">${esc(spec.label)}</span>
+      <select id="${esc(id)}" class="opt-select">
+        ${spec.choices.map(c =>
+          `<option value="${esc(c.value)}"${String(c.value) === String(value) ? ' selected' : ''}>${esc(c.label)}</option>`
+        ).join('')}
+      </select>
+    `;
+    const select = wrap.querySelector('select');
+    select.addEventListener('change', () => { file.options[spec.key] = select.value; });
+  } else if (spec.type === 'toggle') {
+    wrap.innerHTML = `
+      <input type="checkbox" id="${esc(id)}"${value ? ' checked' : ''}>
+      <span class="opt-label">${esc(spec.label)}</span>
+    `;
+    const box = wrap.querySelector('input');
+    box.addEventListener('change', () => { file.options[spec.key] = box.checked; });
+  }
+
+  return wrap;
 }
 
 // ── Queue Rendering ─────────────────────────────────────
@@ -437,7 +588,7 @@ async function convertAll() {
     id:           uuid(),
     inputPath:    file.path,
     outputFormat: file.outputFormat,
-    quality:      file.quality,
+    options:      resolveOptions(file),
     status:       'pending',
     percent:      0,
     error:        null,
@@ -471,7 +622,10 @@ async function runConversion(job) {
       input:        job.inputPath,
       outputFormat: job.outputFormat,
       outputDir:    state.outputFolder || null,
-      quality:      job.quality,
+      // Flat string map: adding an option never changes this call.
+      options:      Object.fromEntries(
+        Object.entries(job.options || {}).map(([k, v]) => [k, String(v)])
+      ),
       jobId:        job.id,
       ocrLang:      state.ocrLang,
     });
@@ -644,10 +798,12 @@ const qualityDisplay = document.getElementById('quality-display');
 qualitySlider.addEventListener('input', () => {
   state.defaultQuality = parseInt(qualitySlider.value, 10);
   qualityDisplay.textContent = state.defaultQuality;
-  // Update quality on existing unsent files
-  state.files
-    .filter(f => f.category === 'image' || f.category === 'video')
-    .forEach(f => { f.quality = state.defaultQuality; });
+  // Apply to queued files that still expose a quality control.
+  state.files.forEach(f => {
+    const hasQuality = getOptionSpecs(f.category, f.outputFormat).some(s => s.key === 'quality');
+    if (hasQuality) f.options = { ...f.options, quality: state.defaultQuality };
+  });
+  renderFileList();
 });
 
 // ── Progress events from Rust ───────────────────────────
