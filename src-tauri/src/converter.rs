@@ -661,92 +661,6 @@ fn encoding_args(out_ext: &str, req: &ConversionRequest) -> Vec<String> {
     }
 }
 
-async fn convert_ffmpeg(
-    app: &tauri::AppHandle,
-    req: &ConversionRequest,
-) -> Result<(), ConverterError> {
-    let ffmpeg = find_engine(&["ffmpeg"], &[])
-        .ok_or_else(|| ConverterError::EngineNotFound("FFmpeg".into()))?;
-
-    let input_str  = req.input.to_string_lossy().to_string();
-    let output_str = req.output.to_string_lossy().to_string();
-
-    // Try to get duration for accurate progress (optional — falls back to spinner)
-    let duration = get_media_duration(&input_str).await.unwrap_or(0.0);
-
-    emit_progress(app, &req.job_id, 2.0, "converting");
-
-    let out_ext = req
-        .output
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-
-    // Global options first, then the input, then per-codec encoding options,
-    // then the output path.
-    let mut args: Vec<String> = vec![
-        "-y".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-progress".into(),
-        "pipe:1".into(),
-        "-i".into(),
-        input_str.clone(),
-    ];
-    args.extend(encoding_args(&out_ext, req));
-    args.push(output_str.clone());
-
-    // Run FFmpeg with -progress pipe:1 so we can parse out_time_us
-    let mut child = Command::new(&ffmpeg)
-        .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    // Drain stderr on its own task. FFmpeg blocks once the pipe buffer fills,
-    // so reading it only after the process exits can deadlock the conversion —
-    // and leaves us with an empty error message when it doesn't.
-    let stderr_handle = child.stderr.take();
-    let stderr_task = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = String::new();
-        if let Some(mut se) = stderr_handle {
-            let _ = se.read_to_string(&mut buf).await;
-        }
-        buf
-    });
-
-    // Read progress from stdout
-    if let Some(stdout) = child.stdout.take() {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(rest) = line.strip_prefix("out_time_us=") {
-                if let Ok(us) = rest.trim().parse::<f64>() {
-                    let pct = if duration > 0.0 {
-                        (us / (duration * 1_000_000.0) * 96.0).clamp(2.0, 96.0)
-                    } else {
-                        50.0
-                    };
-                    emit_progress(app, &req.job_id, pct, "converting");
-                }
-            }
-        }
-    }
-
-    let status = child.wait().await?;
-    let stderr_buf = stderr_task.await.unwrap_or_default();
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(ConverterError::Failed {
-            code:   status.code().unwrap_or(-1),
-            stderr: last_lines(&stderr_buf, 3),
-        })
-    }
-}
-
 /// FFmpeg and friends can emit walls of text; keep the tail, which is where the
 /// actual reason lives, so the UI has something readable to show.
 fn last_lines(text: &str, n: usize) -> String {
@@ -770,6 +684,194 @@ fn is_engine_noise(line: &str) -> bool {
         || line.contains("Consider setting $PYTHONHOME")
         || line.contains("Python path configuration")
         || line.contains("Fontconfig")
+}
+
+/// Run FFmpeg, streaming `-progress` output onto a slice of the progress bar.
+///
+/// `base` and `span` let a multi-pass conversion map each pass onto its own
+/// portion — a GIF's palette pass owns 2–45%, the encode owns 45–95%.
+async fn run_ffmpeg_streaming(
+    app: &tauri::AppHandle,
+    job_id: &str,
+    ffmpeg: &str,
+    args: &[String],
+    duration: f64,
+    base: f64,
+    span: f64,
+) -> Result<(), ConverterError> {
+    let mut child = Command::new(ffmpeg)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    // Drain stderr on its own task. FFmpeg blocks once the pipe buffer fills,
+    // so reading it only after the process exits can deadlock the conversion —
+    // and leaves us with an empty error message when it doesn't.
+    let stderr_handle = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = String::new();
+        if let Some(mut se) = stderr_handle {
+            let _ = se.read_to_string(&mut buf).await;
+        }
+        buf
+    });
+
+    if let Some(stdout) = child.stdout.take() {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(rest) = line.strip_prefix("out_time_us=") {
+                if let Ok(us) = rest.trim().parse::<f64>() {
+                    let pct = if duration > 0.0 {
+                        base + (us / (duration * 1_000_000.0) * span).clamp(0.0, span)
+                    } else {
+                        base + span / 2.0
+                    };
+                    emit_progress(app, job_id, pct, "converting");
+                }
+            }
+        }
+    }
+
+    let status     = child.wait().await?;
+    let stderr_buf = stderr_task.await.unwrap_or_default();
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(ConverterError::Failed {
+            code:   status.code().unwrap_or(-1),
+            stderr: last_lines(&stderr_buf, 3),
+        })
+    }
+}
+
+async fn convert_ffmpeg(
+    app: &tauri::AppHandle,
+    req: &ConversionRequest,
+) -> Result<(), ConverterError> {
+    let ffmpeg = find_ffmpeg()
+        .ok_or_else(|| ConverterError::EngineNotFound("FFmpeg".into()))?;
+
+    let input_str  = req.input.to_string_lossy().to_string();
+    let output_str = req.output.to_string_lossy().to_string();
+
+    let out_ext = req
+        .output
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    // Duration drives the progress fraction; absent, the bar parks mid-way.
+    let duration = get_media_duration(&input_str).await.unwrap_or(0.0);
+
+    emit_progress(app, &req.job_id, 2.0, "converting");
+
+    // Animated GIF is not just another codec — it needs its own two-pass path.
+    if out_ext == "gif" {
+        return convert_to_gif(app, req, &ffmpeg, &input_str, &output_str, duration).await;
+    }
+
+    // Global options first, then the input, then per-codec encoding options,
+    // then the output path.
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-i".into(),
+        input_str.clone(),
+    ];
+    args.extend(encoding_args(&out_ext, req));
+    args.push(output_str.clone());
+
+    run_ffmpeg_streaming(app, &req.job_id, &ffmpeg, &args, duration, 2.0, 94.0).await
+}
+
+/// Video to animated GIF, using the two-pass palette method.
+///
+/// GIF is limited to 256 colours. Letting FFmpeg pick them with its default
+/// palette produces heavy banding and a needlessly large file; generating a
+/// palette from the actual footage first, then dithering against it, is
+/// dramatically better on both counts for the same input.
+async fn convert_to_gif(
+    app: &tauri::AppHandle,
+    req: &ConversionRequest,
+    ffmpeg: &str,
+    input: &str,
+    output: &str,
+    duration: f64,
+) -> Result<(), ConverterError> {
+    let fps = req.opt_choice("fps", &["8", "10", "12", "15", "20", "24"], "12");
+
+    // Width in pixels; -1 keeps the aspect ratio. Lanczos resampling keeps text
+    // and UI edges legible, which matters for screen recordings.
+    let scale = match req.opt("width").and_then(|v| v.parse::<u32>().ok()) {
+        Some(w) => format!(",scale={}:-1:flags=lanczos", w),
+        None => String::new(),
+    };
+    let filters = format!("fps={}{}", fps, scale);
+
+    let work_dir = scratch_dir(&req.job_id)?;
+    let result = gif_passes(app, req, ffmpeg, input, output, duration, &filters, &work_dir).await;
+    let _ = std::fs::remove_dir_all(&work_dir);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn gif_passes(
+    app: &tauri::AppHandle,
+    req: &ConversionRequest,
+    ffmpeg: &str,
+    input: &str,
+    output: &str,
+    duration: f64,
+    filters: &str,
+    work_dir: &Path,
+) -> Result<(), ConverterError> {
+    let palette = work_dir.join("palette.png");
+    let palette_str = palette.to_string_lossy().to_string();
+
+    // Pass 1 — derive a 256-colour palette from the footage itself.
+    // stats_mode=diff weights colours in moving areas, which suits screen
+    // recordings where most of the frame is static.
+    let pass1: Vec<String> = vec![
+        "-y".into(), "-loglevel".into(), "error".into(),
+        "-progress".into(), "pipe:1".into(),
+        "-i".into(), input.to_string(),
+        "-vf".into(), format!("{},palettegen=stats_mode=diff", filters),
+        palette_str.clone(),
+    ];
+    run_ffmpeg_streaming(app, &req.job_id, ffmpeg, &pass1, duration, 2.0, 43.0).await?;
+
+    if !palette.exists() {
+        return Err(ConverterError::Failed {
+            code:   0,
+            stderr: "Could not build a colour palette from this video.".to_string(),
+        });
+    }
+
+    // Pass 2 — encode against that palette.
+    let loop_flag = if req.opt("loop").map(|v| v == "false").unwrap_or(false) {
+        "-1" // play once
+    } else {
+        "0"  // loop forever
+    };
+
+    let pass2: Vec<String> = vec![
+        "-y".into(), "-loglevel".into(), "error".into(),
+        "-progress".into(), "pipe:1".into(),
+        "-i".into(), input.to_string(),
+        "-i".into(), palette_str,
+        "-lavfi".into(),
+        format!("{} [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle", filters),
+        "-loop".into(), loop_flag.into(),
+        output.to_string(),
+    ];
+    run_ffmpeg_streaming(app, &req.job_id, ffmpeg, &pass2, duration, 45.0, 50.0).await
 }
 
 // ── LibreOffice ───────────────────────────────────────────

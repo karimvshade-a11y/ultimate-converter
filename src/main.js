@@ -13,7 +13,7 @@ const DOCUMENT_EXTS = new Set(['docx','doc','xlsx','xls','pptx','ppt','odt','ods
 
 const FORMAT_OPTIONS = {
   image:    ['webp','png','jpg','tiff','bmp','gif'],
-  video:    ['mp4','mkv','mov','avi','webm'],
+  video:    ['mp4','mkv','mov','avi','webm','gif'],
   audio:    ['mp3','wav','flac','aac','ogg','m4a'],
   document: ['pdf','docx','txt'],
 };
@@ -83,6 +83,28 @@ const VIDEO_OPTS = [
   { key: 'mute',   label: 'Remove audio', type: 'toggle', default: false },
 ];
 
+// GIF has no bitrate or codec — frame rate and width are what actually decide
+// quality and file size, so those are the controls it gets.
+const GIF_OPTS = [
+  { key: 'fps', label: 'Frame rate', type: 'select', default: '12', choices: [
+    { value: '24', label: '24 fps (smooth)' },
+    { value: '20', label: '20 fps' },
+    { value: '15', label: '15 fps' },
+    { value: '12', label: '12 fps (balanced)' },
+    { value: '10', label: '10 fps' },
+    { value: '8',  label: '8 fps (smallest)' },
+  ]},
+  { key: 'width', label: 'Width', type: 'select', default: '800', choices: [
+    { value: 'original', label: 'Original' },
+    { value: '1280',     label: '1280 px' },
+    { value: '1000',     label: '1000 px' },
+    { value: '800',      label: '800 px (README)' },
+    { value: '640',      label: '640 px' },
+    { value: '480',      label: '480 px' },
+  ]},
+  { key: 'loop', label: 'Loop forever', type: 'toggle', default: true },
+];
+
 const LOSSY_AUDIO_OPTS = [
   { key: 'abr', label: 'Bitrate', type: 'select', choices: AUDIO_BITRATE_CHOICES, default: '256' },
 ];
@@ -91,7 +113,7 @@ const LOSSY_AUDIO_OPTS = [
 // be a lie.
 const OPTIONS_BY_FORMAT = {
   png: [IMAGE_OPTS[1], IMAGE_OPTS[2]], // PNG is lossless: resize and strip only
-  jpg: IMAGE_OPTS, webp: IMAGE_OPTS, tiff: IMAGE_OPTS, bmp: IMAGE_OPTS, gif: IMAGE_OPTS,
+  jpg: IMAGE_OPTS, webp: IMAGE_OPTS, tiff: IMAGE_OPTS, bmp: IMAGE_OPTS,
 
   mp4: VIDEO_OPTS, mkv: VIDEO_OPTS, mov: VIDEO_OPTS, webm: VIDEO_OPTS, avi: VIDEO_OPTS,
 
@@ -102,6 +124,11 @@ const OPTIONS_BY_FORMAT = {
 };
 
 function getOptionSpecs(category, outputFormat) {
+  // GIF is two different jobs depending on the source: an animation built by
+  // FFmpeg from video, or a single still converted by ImageMagick.
+  if (outputFormat === 'gif') {
+    return category === 'video' ? GIF_OPTS : IMAGE_OPTS;
+  }
   const specs = OPTIONS_BY_FORMAT[outputFormat];
   if (specs) return specs;
   // Unknown target: fall back to whatever the category generally supports.
