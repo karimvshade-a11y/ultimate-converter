@@ -291,6 +291,10 @@ function updateQueueBadge() {
   const pending = state.jobs.filter(
     j => j.status === 'pending' || ACTIVE_STATUSES.includes(j.status)
   ).length;
+
+  // "Cancel All" only exists while there is something to cancel.
+  const toolbar = document.getElementById('queue-toolbar');
+  if (toolbar) toolbar.style.display = pending > 0 ? 'flex' : 'none';
   const badge = document.getElementById('queue-badge');
   if (pending > 0) {
     badge.textContent = pending;
@@ -485,7 +489,7 @@ function buildOptionControl(spec, file, value) {
 // ── Queue Rendering ─────────────────────────────────────
 const STATUS_LABELS = {
   pending: 'Pending', converting: 'Converting…', ocr: 'Reading text…',
-  done: 'Done', error: 'Error',
+  done: 'Done', error: 'Error', cancelled: 'Cancelled',
 };
 
 // Statuses that mean work is still in flight.
@@ -506,10 +510,15 @@ function buildQueueItem(job) {
   const inputName = esc(parsePath(job.inputPath).name);
   const labels = STATUS_LABELS;
   const pct    = Math.round(job.percent || 0);
-  const isFull = job.status === 'done' || job.status === 'error';
+  const isFull = !ACTIVE_STATUSES.includes(job.status) && job.status !== 'pending';
 
   const openFolder = job.status === 'done' && job.outputPath
     ? `<button class="btn-ghost btn-xs open-folder-btn" data-path="${esc(job.outputPath)}">Open Folder</button>`
+    : '';
+
+  // Queued jobs are cancellable too — they simply never start.
+  const cancelBtn = ACTIVE_STATUSES.includes(job.status) || job.status === 'pending'
+    ? `<button class="btn-ghost btn-xs danger cancel-job-btn">Cancel</button>`
     : '';
 
   const errorMsg = job.status === 'error' && job.error
@@ -530,6 +539,7 @@ function buildQueueItem(job) {
     </div>
     <div class="job-status-col">
       <span class="status-badge ${esc(job.status)}">${esc(labels[job.status] || job.status)}</span>
+      ${cancelBtn}
       ${openFolder}
     </div>
   `;
@@ -538,7 +548,22 @@ function buildQueueItem(job) {
     openContainingFolder(e.target.dataset.path);
   });
 
+  div.querySelector('.cancel-job-btn')?.addEventListener('click', () => requestCancel(job));
+
   return div;
+}
+
+/* Ask the backend to stop a job. The status is not changed here — the running
+   conversion decides how to finish, and an OCR run that has already read some
+   pages still writes them out and reports success. */
+async function requestCancel(job) {
+  job.cancelRequested = true;
+  updateJobUI(job);
+  try {
+    await invoke('cancel_job', { jobId: job.id });
+  } catch (err) {
+    showToast(`Could not cancel: ${err}`, 'error');
+  }
 }
 
 /* Update the existing node in place rather than replacing it.
@@ -556,7 +581,7 @@ function updateJobUI(job) {
   }
 
   const pct    = Math.round(job.percent || 0);
-  const isFull = job.status === 'done' || job.status === 'error';
+  const isFull = !ACTIVE_STATUSES.includes(job.status) && job.status !== 'pending';
 
   // Hot path: runs on every progress event, touches only what changed.
   const bar = el.querySelector('.progress-bar');
@@ -569,13 +594,22 @@ function updateJobUI(job) {
   const detailEl = el.querySelector('.job-detail');
   if (detailEl) detailEl.textContent = job.detail ? ` · ${job.detail}` : '';
 
+  // Cancelling is not instant — an OCR run finishes its current page first —
+  // so show that the request landed rather than leaving the button live.
+  const cancelEl = el.querySelector('.cancel-job-btn');
+  if (cancelEl && job.cancelRequested) {
+    cancelEl.textContent = 'Stopping…';
+    cancelEl.disabled    = true;
+  }
+
   // Styling changes only on a status transition (a few times per job).
   const statusChanged = el.dataset.status !== job.status;
   if (statusChanged) {
     el.dataset.status = job.status;
 
     el.classList.remove(
-    'status-pending', 'status-converting', 'status-ocr', 'status-done', 'status-error'
+    'status-pending', 'status-converting', 'status-ocr',
+    'status-done', 'status-error', 'status-cancelled'
   );
     el.classList.add(`status-${job.status}`);
 
@@ -640,6 +674,13 @@ async function convertAll() {
 }
 
 async function runConversion(job) {
+  // Cancelled while queued: it never starts, so the backend never hears of it.
+  if (job.cancelRequested) {
+    job.status = 'cancelled';
+    updateJobUI(job);
+    return;
+  }
+
   job.status  = 'converting';
   job.percent = 0;
   updateJobUI(job);
@@ -661,9 +702,18 @@ async function runConversion(job) {
     job.outputPath = outputPath;
     showToast(`✅ ${parsePath(job.inputPath).name} converted!`, 'success');
   } catch (err) {
-    job.status = 'error';
-    job.error  = String(err);
-    showToast(`❌ ${parsePath(job.inputPath).name}: ${err}`, 'error', 5000);
+    const message = String(err);
+    // A cancelled job is a user decision, not a failure — don't dress it up
+    // in red as though something went wrong.
+    if (job.cancelRequested || message.includes('Cancelled')) {
+      job.status = 'cancelled';
+      job.error  = null;
+      showToast(`Cancelled ${parsePath(job.inputPath).name}`, 'info');
+    } else {
+      job.status = 'error';
+      job.error  = message;
+      showToast(`❌ ${parsePath(job.inputPath).name}: ${err}`, 'error', 5000);
+    }
   }
 
   updateJobUI(job);
@@ -807,6 +857,18 @@ document.getElementById('clear-all-btn').addEventListener('click', () => {
 });
 
 document.getElementById('convert-all-btn').addEventListener('click', convertAll);
+
+document.getElementById('cancel-all-btn').addEventListener('click', async () => {
+  // Mark queued jobs first: they never reach the backend, so the registry
+  // knows nothing about them.
+  const stoppable = state.jobs.filter(
+    j => j.status === 'pending' || ACTIVE_STATUSES.includes(j.status)
+  );
+  stoppable.forEach(j => { j.cancelRequested = true; updateJobUI(j); });
+
+  try { await invoke('cancel_all_jobs'); }
+  catch (err) { showToast(`Could not cancel: ${err}`, 'error'); }
+});
 
 document.getElementById('change-output-btn').addEventListener('click', pickOutputFolder);
 

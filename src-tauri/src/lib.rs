@@ -1,7 +1,57 @@
 mod converter;
 
-use converter::ConversionRequest;
+use converter::{CancelToken, ConversionRequest};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Cancellation tokens for jobs that are currently running.
+///
+/// A job registers on start and removes itself on finish, so the map only ever
+/// holds live work and `cancel_job` on a finished id is simply a no-op.
+#[derive(Default)]
+struct JobRegistry {
+    running: Mutex<HashMap<String, Arc<CancelToken>>>,
+}
+
+impl JobRegistry {
+    fn register(&self, job_id: &str) -> Arc<CancelToken> {
+        let token = Arc::new(CancelToken::new());
+        if let Ok(mut map) = self.running.lock() {
+            map.insert(job_id.to_string(), Arc::clone(&token));
+        }
+        token
+    }
+
+    fn finish(&self, job_id: &str) {
+        if let Ok(mut map) = self.running.lock() {
+            map.remove(job_id);
+        }
+    }
+
+    fn cancel(&self, job_id: &str) -> bool {
+        let token = self.running.lock().ok().and_then(|m| m.get(job_id).cloned());
+        match token {
+            Some(t) => {
+                t.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn cancel_all(&self) -> usize {
+        let tokens: Vec<Arc<CancelToken>> = self
+            .running
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        for t in &tokens {
+            t.cancel();
+        }
+        tokens.len()
+    }
+}
 
 /// Pick an output path that never clobbers an existing file.
 ///
@@ -67,6 +117,7 @@ async fn pick_output_folder() -> Result<Option<String>, String> {
 #[tauri::command]
 async fn convert_file(
     app: tauri::AppHandle,
+    registry: tauri::State<'_, JobRegistry>,
     input: String,
     output_format: String,
     output_dir: Option<String>,
@@ -101,19 +152,35 @@ async fn convert_file(
 
     let output_path = unique_output_path(&out_dir, &stem, &output_format);
 
+    let cancel = registry.register(&job_id);
+
     let req = ConversionRequest {
         input:  input_path,
         output: output_path.clone(),
         job_id: job_id.clone(),
         ocr_lang,
         options: options.unwrap_or_default(),
+        cancel,
     };
 
-    converter::convert(app, req)
-        .await
-        .map_err(|e| e.to_string())?;
+    let result = converter::convert(app, req).await;
+    registry.finish(&job_id);
+
+    result.map_err(|e| e.to_string())?;
 
     Ok(output_path.to_string_lossy().to_string())
+}
+
+/// Stop a running conversion. Unknown or already-finished ids are a no-op.
+#[tauri::command]
+async fn cancel_job(registry: tauri::State<'_, JobRegistry>, job_id: String) -> Result<bool, String> {
+    Ok(registry.cancel(&job_id))
+}
+
+/// Stop every running conversion; returns how many were signalled.
+#[tauri::command]
+async fn cancel_all_jobs(registry: tauri::State<'_, JobRegistry>) -> Result<usize, String> {
+    Ok(registry.cancel_all())
 }
 
 /// Check which conversion engines are on PATH.
@@ -271,10 +338,13 @@ pub fn run() {
     converter::clean_stale_scratch_dirs();
 
     tauri::Builder::default()
+        .manage(JobRegistry::default())
         .invoke_handler(tauri::generate_handler![
             pick_files,
             pick_output_folder,
             convert_file,
+            cancel_job,
+            cancel_all_jobs,
             get_engine_status,
             get_ocr_languages,
             open_folder,

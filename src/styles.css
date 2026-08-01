@@ -536,6 +536,7 @@ input, select { font-family: inherit; }
 .queue-item.status-error { border-color: rgba(239,68,68,0.2); }
 .queue-item.status-converting { border-color: rgba(109,93,246,0.3); }
 .queue-item.status-ocr { border-color: rgba(234,179,8,0.3); }
+.queue-item.status-cancelled { border-color: rgba(148,163,184,0.2); opacity: 0.75; }
 
 .job-file-info {}
 .job-name {
@@ -623,6 +624,7 @@ input, select { font-family: inherit; }
                            animation: pulse-badge 1.5s ease-in-out infinite; }
 .status-badge.ocr       { background: rgba(234,179,8,0.18);   color: #eab308;
                            animation: pulse-badge 1.5s ease-in-out infinite; }
+.status-badge.cancelled { background: rgba(148,163,184,0.15); color: #94a3b8; }
 .status-badge.done      { background: rgba(34,197,94,0.15);   color: #22c55e; }
 .status-badge.error     { background: rgba(239,68,68,0.15);   color: #ef4444; }
 

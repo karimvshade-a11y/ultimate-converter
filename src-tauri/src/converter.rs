@@ -19,8 +19,110 @@ pub enum ConverterError {
     EngineNotFound(String),
     #[error("Conversion failed (exit code {code}): {stderr}")]
     Failed { code: i32, stderr: String },
+    #[error("Cancelled")]
+    Cancelled,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+// ── Cancellation ──────────────────────────────────────────
+
+/// Cooperative cancellation for a running job.
+///
+/// Killing the engine process is only half of it. A long OCR run should stop
+/// *between pages* and keep the text it already recognised, so cancelling an
+/// hour-long job does not throw away the hour.
+pub struct CancelToken {
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self { tx: tokio::sync::watch::channel(false).0 }
+    }
+
+    pub fn cancel(&self) {
+        // send_replace, not send: `send` fails when no receiver exists yet and
+        // would leave the flag unset, losing a cancellation issued between two
+        // subprocess spawns.
+        self.tx.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    /// Resolves once cancelled. Never resolves otherwise.
+    pub async fn cancelled(&self) {
+        let mut rx = self.tx.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+        // Sender gone: nothing can cancel us now.
+        std::future::pending::<()>().await
+    }
+}
+
+/// Spawn a command and wait for it, aborting if the job is cancelled.
+///
+/// stdout and stderr are drained concurrently — reading them only after exit
+/// deadlocks as soon as a pipe buffer fills.
+async fn run_cancellable(
+    mut cmd: Command,
+    token: &CancelToken,
+) -> Result<std::process::Output, ConverterError> {
+    if token.is_cancelled() {
+        return Err(ConverterError::Cancelled);
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+
+    let out_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let status = tokio::select! {
+        biased;
+        _ = token.cancelled() => {
+            let _ = child.kill().await;
+            return Err(ConverterError::Cancelled);
+        }
+        status = child.wait() => status?,
+    };
+
+    Ok(std::process::Output {
+        status,
+        stdout: out_task.await.unwrap_or_default(),
+        stderr: err_task.await.unwrap_or_default(),
+    })
 }
 
 // ── Progress payload (sent to JS) ─────────────────────────
@@ -68,6 +170,7 @@ pub struct ConversionRequest {
     /// Format-specific settings, declared by the frontend schema. Kept as a
     /// flat string map so adding an option needs no signature change here.
     pub options:  HashMap<String, String>,
+    pub cancel:   std::sync::Arc<CancelToken>,
 }
 
 impl ConversionRequest {
@@ -198,7 +301,63 @@ mod option_tests {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            cancel:   std::sync::Arc::new(CancelToken::new()),
         }
+    }
+
+    #[test]
+    fn a_fresh_token_is_not_cancelled_and_flips_once_cancelled() {
+        let token = CancelToken::new();
+        assert!(!token.is_cancelled());
+        token.cancel();
+        assert!(token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn cancelled_resolves_immediately_when_already_cancelled() {
+        let token = CancelToken::new();
+        token.cancel();
+        // Would hang if the already-cancelled case were not short-circuited.
+        tokio::time::timeout(std::time::Duration::from_secs(2), token.cancelled())
+            .await
+            .expect("cancelled() must return immediately for an already-cancelled token");
+    }
+
+    #[tokio::test]
+    async fn cancelled_wakes_a_waiter_signalled_from_elsewhere() {
+        let token = std::sync::Arc::new(CancelToken::new());
+        let other = std::sync::Arc::clone(&token);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            other.cancel();
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), token.cancelled())
+            .await
+            .expect("a waiter must wake when another task cancels");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_job_kills_the_process_it_is_waiting_on() {
+        let token = std::sync::Arc::new(CancelToken::new());
+        let other = std::sync::Arc::clone(&token);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            other.cancel();
+        });
+
+        // A command that would otherwise run far longer than the test.
+        let mut cmd = Command::new("ping");
+        cmd.args(["-n", "30", "127.0.0.1"]);
+
+        let started = std::time::Instant::now();
+        let result  = run_cancellable(cmd, &token).await;
+
+        assert!(matches!(result, Err(ConverterError::Cancelled)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "cancellation should return promptly, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -550,7 +709,9 @@ async fn convert_image(
 
     args.push(req.output.to_string_lossy().to_string());
 
-    let output = Command::new(&magick).args(&args).output().await?;
+    let mut cmd = Command::new(&magick);
+    cmd.args(&args);
+    let output = run_cancellable(cmd, &req.cancel).await?;
 
     emit_progress(app, &req.job_id, 90.0, "converting");
 
@@ -698,11 +859,17 @@ async fn run_ffmpeg_streaming(
     duration: f64,
     base: f64,
     span: f64,
+    cancel: &CancelToken,
 ) -> Result<(), ConverterError> {
+    if cancel.is_cancelled() {
+        return Err(ConverterError::Cancelled);
+    }
+
     let mut child = Command::new(ffmpeg)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
 
     // Drain stderr on its own task. FFmpeg blocks once the pipe buffer fills,
@@ -720,7 +887,19 @@ async fn run_ffmpeg_streaming(
 
     if let Some(stdout) = child.stdout.take() {
         let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        loop {
+            let line = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let _ = child.kill().await;
+                    return Err(ConverterError::Cancelled);
+                }
+                next = lines.next_line() => match next {
+                    Ok(Some(l)) => l,
+                    _ => break,
+                },
+            };
+
             if let Some(rest) = line.strip_prefix("out_time_us=") {
                 if let Ok(us) = rest.trim().parse::<f64>() {
                     let pct = if duration > 0.0 {
@@ -734,7 +913,14 @@ async fn run_ffmpeg_streaming(
         }
     }
 
-    let status     = child.wait().await?;
+    let status = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            return Err(ConverterError::Cancelled);
+        }
+        s = child.wait() => s?,
+    };
     let stderr_buf = stderr_task.await.unwrap_or_default();
 
     if status.success() {
@@ -788,7 +974,7 @@ async fn convert_ffmpeg(
     args.extend(encoding_args(&out_ext, req));
     args.push(output_str.clone());
 
-    run_ffmpeg_streaming(app, &req.job_id, &ffmpeg, &args, duration, 2.0, 94.0).await
+    run_ffmpeg_streaming(app, &req.job_id, &ffmpeg, &args, duration, 2.0, 94.0, &req.cancel).await
 }
 
 /// Video to animated GIF, using the two-pass palette method.
@@ -845,7 +1031,7 @@ async fn gif_passes(
         "-vf".into(), format!("{},palettegen=stats_mode=diff", filters),
         palette_str.clone(),
     ];
-    run_ffmpeg_streaming(app, &req.job_id, ffmpeg, &pass1, duration, 2.0, 43.0).await?;
+    run_ffmpeg_streaming(app, &req.job_id, ffmpeg, &pass1, duration, 2.0, 43.0, &req.cancel).await?;
 
     if !palette.exists() {
         return Err(ConverterError::Failed {
@@ -871,7 +1057,7 @@ async fn gif_passes(
         "-loop".into(), loop_flag.into(),
         output.to_string(),
     ];
-    run_ffmpeg_streaming(app, &req.job_id, ffmpeg, &pass2, duration, 45.0, 50.0).await
+    run_ffmpeg_streaming(app, &req.job_id, ffmpeg, &pass2, duration, 45.0, 50.0, &req.cancel).await
 }
 
 // ── LibreOffice ───────────────────────────────────────────
@@ -901,7 +1087,8 @@ async fn convert_libreoffice(
     emit_progress(app, &req.job_id, 30.0, "converting");
 
     let result =
-        libreoffice_convert(&soffice, &req.input, &out_ext, &req.output, &work_dir).await;
+        libreoffice_convert(&soffice, &req.input, &out_ext, &req.output, &work_dir, &req.cancel)
+            .await;
 
     let _ = std::fs::remove_dir_all(&work_dir);
 
@@ -945,18 +1132,18 @@ async fn libreoffice_convert(
     out_ext: &str,
     final_output: &Path,
     work_dir: &Path,
+    cancel: &CancelToken,
 ) -> Result<(), ConverterError> {
-    let output = Command::new(soffice)
-        .args([
-            "--headless",
-            "--convert-to",
-            out_ext,
-            "--outdir",
-            work_dir.to_string_lossy().as_ref(),
-            input.to_string_lossy().as_ref(),
-        ])
-        .output()
-        .await?;
+    let mut cmd = Command::new(soffice);
+    cmd.args([
+        "--headless",
+        "--convert-to",
+        out_ext,
+        "--outdir",
+        work_dir.to_string_lossy().as_ref(),
+        input.to_string_lossy().as_ref(),
+    ]);
+    let output = run_cancellable(cmd, cancel).await?;
 
     if !output.status.success() {
         return Err(ConverterError::Failed {
@@ -1033,7 +1220,7 @@ async fn pdf_to_text(
 
     if let Some(pdftotext) = find_pdftotext() {
         emit_progress(app, &req.job_id, 15.0, "converting");
-        if let Some(text) = extract_text_layer(&pdftotext, work_dir).await? {
+        if let Some(text) = extract_text_layer(&pdftotext, work_dir, &req.cancel).await? {
             std::fs::write(&req.output, text)?;
             emit_progress(app, &req.job_id, 95.0, "converting");
             return Ok(());
@@ -1047,16 +1234,15 @@ async fn pdf_to_text(
 async fn extract_text_layer(
     pdftotext: &str,
     work_dir: &Path,
+    cancel: &CancelToken,
 ) -> Result<Option<String>, ConverterError> {
     let staged_out = work_dir.join("layer.txt");
 
     // Relative, ASCII names: the common Windows build is Xpdf, which opens files
     // through ANSI APIs and cannot see a path containing non-ASCII characters.
-    let output = Command::new(pdftotext)
-        .current_dir(work_dir)
-        .args(["-enc", "UTF-8", "input.pdf", "layer.txt"])
-        .output()
-        .await?;
+    let mut cmd = Command::new(pdftotext);
+    cmd.current_dir(work_dir).args(["-enc", "UTF-8", "input.pdf", "layer.txt"]);
+    let output = run_cancellable(cmd, cancel).await?;
 
     if !output.status.success() || !staged_out.exists() {
         return Ok(None);
@@ -1137,16 +1323,23 @@ async fn ocr_pdf(
             }
         }
 
+        // Stop on a page boundary and keep what has been read. Cancelling an
+        // hour-long scan should not discard the hour.
+        if req.cancel.is_cancelled() {
+            if pages_done == 0 {
+                return Err(ConverterError::Cancelled);
+            }
+            break;
+        }
+
         let page_arg = page_no.to_string();
-        let render = Command::new(&pdftoppm)
-            .current_dir(work_dir)
-            .args([
-                "-r", "300", "-png",
-                "-f", &page_arg, "-l", &page_arg,
-                "input.pdf", "page",
-            ])
-            .output()
-            .await?;
+        let mut render_cmd = Command::new(&pdftoppm);
+        render_cmd.current_dir(work_dir).args([
+            "-r", "300", "-png",
+            "-f", &page_arg, "-l", &page_arg,
+            "input.pdf", "page",
+        ]);
+        let render = run_cancellable(render_cmd, &req.cancel).await?;
 
         if !render.status.success() {
             if page_no == 1 {
@@ -1162,6 +1355,11 @@ async fn ocr_pdf(
             break; // No image produced: past the end of the document.
         };
 
+        if req.cancel.is_cancelled() && pages_done > 0 {
+            let _ = std::fs::remove_file(&page_png);
+            break;
+        }
+
         let page_name = page_png.file_name().unwrap_or_default().to_string_lossy().to_string();
         let stem      = format!("ocr-{}", page_no);
 
@@ -1176,7 +1374,7 @@ async fn ocr_pdf(
         // No "txt" config argument: .txt is the default output, and that config
         // lives in the system tessdata folder, which a custom dir does not have.
         cmd.args([&page_name, &stem, "-l", &lang]);
-        let out = cmd.output().await?;
+        let out = run_cancellable(cmd, &req.cancel).await?;
 
         // Reclaim the page image immediately rather than at the end.
         let _ = std::fs::remove_file(&page_png);
@@ -1330,12 +1528,11 @@ async fn markdown_to_pdf_inner(
 
     emit_progress(app, &req.job_id, 25.0, "converting");
 
-    let output = Command::new(pandoc)
-        .arg(req.input.to_string_lossy().as_ref())
+    let mut cmd = Command::new(pandoc);
+    cmd.arg(req.input.to_string_lossy().as_ref())
         .arg("-o")
-        .arg(intermediate.to_string_lossy().as_ref())
-        .output()
-        .await?;
+        .arg(intermediate.to_string_lossy().as_ref());
+    let output = run_cancellable(cmd, &req.cancel).await?;
 
     if !output.status.success() {
         return Err(ConverterError::Failed {
@@ -1348,7 +1545,7 @@ async fn markdown_to_pdf_inner(
 
     let lo_dir = work_dir.join("pdf");
     std::fs::create_dir_all(&lo_dir)?;
-    libreoffice_convert(soffice, &intermediate, "pdf", &req.output, &lo_dir).await
+    libreoffice_convert(soffice, &intermediate, "pdf", &req.output, &lo_dir, &req.cancel).await
 }
 
 // ── Pandoc ────────────────────────────────────────────────
@@ -1378,14 +1575,13 @@ async fn convert_pandoc(
 
     emit_progress(app, &req.job_id, 20.0, "converting");
 
-    let output = Command::new(&pandoc)
-        .args([
-            req.input.to_string_lossy().as_ref(),
-            "-o",
-            req.output.to_string_lossy().as_ref(),
-        ])
-        .output()
-        .await?;
+    let mut cmd = Command::new(&pandoc);
+    cmd.args([
+        req.input.to_string_lossy().as_ref(),
+        "-o",
+        req.output.to_string_lossy().as_ref(),
+    ]);
+    let output = run_cancellable(cmd, &req.cancel).await?;
 
     emit_progress(app, &req.job_id, 90.0, "converting");
 
