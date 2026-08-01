@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Ultimate local file converter — convert images, videos, audio, and documents without uploading to the cloud." />
+  <title>Ultimate Converter</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+
+    <!-- ─── Sidebar ──────────────────────────────────────── -->
+    <aside id="sidebar">
+      <div class="logo">
+        <div class="logo-mark">
+          <svg viewBox="0 0 32 32" fill="none" width="28" height="28">
+            <rect width="32" height="32" rx="8" fill="url(#logo-grad)"/>
+            <path d="M10 20V14l6 6 6-6v6" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M10 12h12" stroke="white" stroke-width="2" stroke-linecap="round"/>
+            <defs>
+              <linearGradient id="logo-grad" x1="0" y1="0" x2="32" y2="32">
+                <stop stop-color="#6d5df6"/>
+                <stop offset="1" stop-color="#a855f7"/>
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+        <div class="logo-text">
+          <span class="logo-name">Ultimate</span>
+          <span class="logo-tagline">Converter</span>
+        </div>
+      </div>
+
+      <nav class="nav-menu">
+        <a class="nav-item active" data-page="convert" id="nav-convert">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M7 16V4m0 0L3 8m4-4l4 4M17 8v12m0 0l4-4m-4 4l-4-4"/>
+          </svg>
+          <span>Convert</span>
+        </a>
+        <a class="nav-item" data-page="queue" id="nav-queue">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/>
+          </svg>
+          <span>Queue</span>
+          <span class="nav-badge" id="queue-badge" style="display:none">0</span>
+        </a>
+        <a class="nav-item" data-page="engines" id="nav-engines">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2l3.09 6.26L22 9.27l-5 4.87L18.18 21 12 17.77 5.82 21 7 14.14 2 9.27l6.91-1.01L12 2z"/>
+          </svg>
+          <span>Engines</span>
+          <span class="nav-badge warning" id="engines-badge" style="display:none">!</span>
+        </a>
+        <a class="nav-item" data-page="settings" id="nav-settings">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/>
+          </svg>
+          <span>Settings</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <span class="version-badge">v0.1.0</span>
+      </div>
+    </aside>
+
+    <!-- ─── Main Content ────────────────────────────────── -->
+    <main id="main-content">
+
+      <!-- Convert Page -->
+      <section class="page active" id="page-convert">
+        <header class="page-header">
+          <h1>Convert Files</h1>
+          <p>All conversions happen locally — your files never leave your machine</p>
+        </header>
+
+        <div id="drop-zone" class="drop-zone">
+          <div class="drop-inner">
+            <div class="drop-icon-wrap">
+              <svg viewBox="0 0 80 80" fill="none" class="drop-svg" width="80" height="80">
+                <circle cx="40" cy="40" r="36" fill="url(#drop-bg)" opacity="0.15"/>
+                <rect x="20" y="24" width="40" height="32" rx="6" stroke="url(#drop-grad)" stroke-width="1.5" fill="none"/>
+                <path d="M40 34v14M33 41l7 7 7-7" stroke="url(#drop-grad)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M28 30h4M48 30h4" stroke="url(#drop-grad)" stroke-width="1.5" stroke-linecap="round" opacity="0.6"/>
+                <defs>
+                  <linearGradient id="drop-grad" x1="20" y1="24" x2="60" y2="56" gradientUnits="userSpaceOnUse">
+                    <stop stop-color="#6d5df6"/>
+                    <stop offset="1" stop-color="#a855f7"/>
+                  </linearGradient>
+                  <radialGradient id="drop-bg" cx="40" cy="40" r="36" gradientUnits="userSpaceOnUse">
+                    <stop stop-color="#6d5df6"/>
+                    <stop offset="1" stop-color="#a855f7"/>
+                  </radialGradient>
+                </defs>
+              </svg>
+            </div>
+            <div class="drop-text-wrap">
+              <p class="drop-headline">Drop your files here</p>
+              <p class="drop-subtext">or <button class="link-btn" id="browse-btn">browse to upload</button></p>
+            </div>
+            <div class="drop-chips">
+              <span class="chip">🖼️ Images</span>
+              <span class="chip">🎬 Video</span>
+              <span class="chip">🎵 Audio</span>
+              <span class="chip">📄 Docs</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="file-list-wrap" style="display:none">
+          <div class="section-label">
+            <span>Files to convert</span>
+            <span id="file-count-label" class="count-badge">0</span>
+          </div>
+          <div id="file-list"></div>
+        </div>
+
+        <div id="convert-actions" class="convert-actions" style="display:none">
+          <div class="output-row">
+            <svg viewBox="0 0 20 20" fill="currentColor" width="14" height="14" style="color:var(--text-3)">
+              <path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z"/>
+            </svg>
+            <span class="output-label">Output:</span>
+            <span id="output-folder-display" class="output-path">Same folder as input</span>
+            <button id="change-output-btn" class="btn-ghost btn-xs">Change</button>
+          </div>
+          <div class="action-row">
+            <button id="add-more-btn" class="btn-ghost btn-sm">+ Add More</button>
+            <button id="clear-all-btn" class="btn-ghost btn-sm danger">Clear All</button>
+            <button id="convert-all-btn" class="btn-primary">
+              <svg viewBox="0 0 20 20" fill="currentColor" width="15" height="15">
+                <path fill-rule="evenodd" d="M11.3 1.046A1 1 0 0112 2v5h4a1 1 0 01.82 1.573l-7 10A1 1 0 018 18v-5H4a1 1 0 01-.82-1.573l7-10a1 1 0 011.12-.38z" clip-rule="evenodd"/>
+              </svg>
+              Convert All
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Queue Page -->
+      <section class="page" id="page-queue">
+        <header class="page-header">
+          <h1>Conversion Queue</h1>
+          <p>Track the status of your conversions</p>
+        </header>
+        <div id="queue-list">
+          <div class="empty-state" id="queue-empty">
+            <div class="empty-icon">
+              <svg viewBox="0 0 64 64" fill="none" width="56" height="56">
+                <rect x="12" y="10" width="40" height="44" rx="6" stroke="var(--text-3)" stroke-width="1.5"/>
+                <path d="M20 22h24M20 30h24M20 38h14" stroke="var(--text-3)" stroke-width="1.5" stroke-linecap="round"/>
+              </svg>
+            </div>
+            <p>No conversions yet</p>
+            <span>Go to Convert and drop some files to get started</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Engines Page -->
+      <section class="page" id="page-engines">
+        <header class="page-header">
+          <h1>Engine Status</h1>
+          <p>Install these free tools to unlock conversion features</p>
+        </header>
+        <div class="engines-toolbar">
+          <button id="refresh-engines-btn" class="btn-ghost btn-sm">
+            <svg viewBox="0 0 20 20" fill="currentColor" width="14" height="14">
+              <path fill-rule="evenodd" d="M4 2a1 1 0 011 1v2.101a7.002 7.002 0 0111.601 2.566 1 1 0 11-1.885.666A5.002 5.002 0 005.999 7H9a1 1 0 010 2H4a1 1 0 01-1-1V3a1 1 0 011-1zm.008 9.057a1 1 0 011.276.61A5.002 5.002 0 0014.001 13H11a1 1 0 110-2h5a1 1 0 011 1v5a1 1 0 11-2 0v-2.101a7.002 7.002 0 01-11.601-2.566 1 1 0 01.61-1.276z" clip-rule="evenodd"/>
+            </svg>
+            Refresh Status
+          </button>
+        </div>
+        <div id="engines-grid" class="engines-grid">
+          <div class="engines-loading">Checking installed engines…</div>
+        </div>
+      </section>
+
+      <!-- Settings Page -->
+      <section class="page" id="page-settings">
+        <header class="page-header">
+          <h1>Settings</h1>
+          <p>Customize your conversion preferences</p>
+        </header>
+
+        <div class="settings-list">
+          <div class="settings-card">
+            <div class="settings-group-title">Output</div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-label">Default Output Folder</div>
+                <div class="setting-desc">Where converted files are saved. Defaults to the same folder as the input file.</div>
+              </div>
+              <div class="setting-control">
+                <span id="settings-output-path" class="setting-value">Same as input file</span>
+                <div class="setting-btns">
+                  <button id="settings-change-output" class="btn-ghost btn-sm">Change</button>
+                  <button id="settings-reset-output" class="btn-ghost btn-sm danger">Reset</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-card">
+            <div class="settings-group-title">OCR</div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-label">Scanned Document Language</div>
+                <div class="setting-desc">Used when a PDF has no text layer and must be read by OCR. Pick the language actually printed in the document — the wrong one produces gibberish.</div>
+              </div>
+              <div class="setting-control">
+                <select id="ocr-lang-select" class="format-select" aria-label="OCR language">
+                  <option value="eng">English</option>
+                </select>
+                <div id="ocr-lang-hint" class="setting-value" style="margin-top:6px"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-card">
+            <div class="settings-group-title">Conversion Quality</div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-label">Default Image Quality</div>
+                <div class="setting-desc">Used when converting images. Higher = better quality, larger file size.</div>
+              </div>
+              <div class="setting-control">
+                <div class="slider-row">
+                  <input type="range" id="quality-slider" min="1" max="100" value="90" class="slider" aria-label="Image quality">
+                  <span id="quality-display" class="quality-value">90</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>

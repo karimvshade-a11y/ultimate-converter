@@ -1,0 +1,729 @@
+/* ══════════════════════════════════════════════════
+   ULTIMATE CONVERTER — Frontend Logic
+   ══════════════════════════════════════════════════ */
+
+const { invoke } = window.__TAURI__.core;
+const { listen }  = window.__TAURI__.event;
+
+// ── File-type tables ───────────────────────────────────
+const IMAGE_EXTS    = new Set(['png','jpg','jpeg','webp','tiff','tif','bmp','gif','heic','avif','ico']);
+const VIDEO_EXTS    = new Set(['mp4','mkv','mov','avi','webm','m4v','flv','wmv','3gp','ts']);
+const AUDIO_EXTS    = new Set(['mp3','wav','flac','aac','ogg','m4a','wma','opus','ape']);
+const DOCUMENT_EXTS = new Set(['docx','doc','xlsx','xls','pptx','ppt','odt','ods','odp','pdf','rtf','txt','md','html']);
+
+const FORMAT_OPTIONS = {
+  image:    ['webp','png','jpg','tiff','bmp','gif'],
+  video:    ['mp4','mkv','mov','avi','webm'],
+  audio:    ['mp3','wav','flac','aac','ogg','m4a'],
+  document: ['pdf','docx','txt'],
+};
+
+const CATEGORY_ICONS = {
+  image: '🖼️', video: '🎬', audio: '🎵', document: '📄', unknown: '📎',
+};
+
+const ENGINE_INFO = [
+  {
+    key: 'imagemagick',
+    name: 'ImageMagick',
+    icon: '🖼️',
+    description: 'Converts images between 200+ formats. Powers PNG, JPG, WebP, TIFF, BMP, GIF, HEIC and more.',
+    formats: 'PNG · JPG · WebP · TIFF · BMP · GIF · HEIC',
+    installUrl: 'https://imagemagick.org/script/download.php#windows',
+  },
+  {
+    key: 'ffmpeg',
+    name: 'FFmpeg',
+    icon: '🎬',
+    description: 'Industry-standard tool for video and audio conversion. Supports virtually every media format.',
+    formats: 'MP4 · MKV · MOV · AVI · MP3 · WAV · FLAC · AAC · OGG',
+    installUrl: 'https://www.gyan.dev/ffmpeg/builds/',
+  },
+  {
+    key: 'libreoffice',
+    name: 'LibreOffice',
+    icon: '📄',
+    description: 'Converts office documents to PDF and other formats using headless mode.',
+    formats: 'DOCX · XLSX · PPTX · ODP · ODT · PDF · RTF',
+    installUrl: 'https://www.libreoffice.org/download/download-libreoffice/',
+  },
+  {
+    key: 'pandoc',
+    name: 'Pandoc',
+    icon: '📝',
+    description: 'Universal markup converter for Markdown, HTML, DOCX, EPUB, and LaTeX.',
+    formats: 'MD · HTML · DOCX · EPUB · LaTeX · RST · TXT',
+    installUrl: 'https://pandoc.org/installing.html',
+  },
+  {
+    key: 'poppler',
+    name: 'Poppler',
+    icon: '📕',
+    description: 'Extracts text from PDFs and renders their pages to images for OCR. LibreOffice cannot do either — it opens PDFs in Draw, which has no text export.',
+    formats: 'PDF → TXT · PDF → image (for OCR)',
+    installUrl: 'https://github.com/oschwartz10612/poppler-windows/releases',
+  },
+  {
+    key: 'tesseract',
+    name: 'Tesseract OCR',
+    icon: '🔍',
+    description: 'Reads text from scanned PDFs that contain no text layer. Runs fully offline. Needs one language pack per script — add .traineddata files to %LOCALAPPDATA%\\UltimateConverter\\tessdata (no admin needed).',
+    formats: 'Scanned PDF → TXT',
+    installUrl: 'https://github.com/UB-Mannheim/tesseract/wiki',
+  },
+];
+
+// ── App State ──────────────────────────────────────────
+const state = {
+  currentPage:   'convert',
+  files:         [],   // FileEntry[]
+  jobs:          [],   // Job[]
+  outputFolder:  null, // null = same as input
+  defaultQuality: 90,
+  engineStatus:  {},
+  ocrLang:       'eng',
+  ocrLanguages:  [],
+};
+
+// Language codes Tesseract reports are opaque; show readable names where known.
+const OCR_LANG_NAMES = {
+  ara: 'Arabic', eng: 'English', fra: 'French', deu: 'German', spa: 'Spanish',
+  ita: 'Italian', por: 'Portuguese', rus: 'Russian', tur: 'Turkish',
+  fas: 'Persian', urd: 'Urdu', heb: 'Hebrew', hin: 'Hindi',
+  chi_sim: 'Chinese (Simplified)', chi_tra: 'Chinese (Traditional)',
+  jpn: 'Japanese', kor: 'Korean', nld: 'Dutch', pol: 'Polish',
+  osd: 'Orientation detection',
+};
+
+// ── Utility helpers ────────────────────────────────────
+function uuid() {
+  return crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
+}
+
+/* Escape anything user-controlled before it reaches innerHTML.
+   Filenames are untrusted input — a file called `<img onerror=...>` would
+   otherwise get script access to the Tauri invoke() bridge. */
+function esc(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function parsePath(path) {
+  const normalized = path.replace(/\\/g, '/');
+  const parts = normalized.split('/');
+  const name = parts[parts.length - 1] || path;
+  const dotIdx = name.lastIndexOf('.');
+  const ext = dotIdx > 0 ? name.slice(dotIdx + 1).toLowerCase() : '';
+  return { name, ext };
+}
+
+function getCategory(ext) {
+  if (IMAGE_EXTS.has(ext))    return 'image';
+  if (VIDEO_EXTS.has(ext))    return 'video';
+  if (AUDIO_EXTS.has(ext))    return 'audio';
+  if (DOCUMENT_EXTS.has(ext)) return 'document';
+  return 'unknown';
+}
+
+/* Targets that are actually reachable for this input.
+   A PDF can only become text: LibreOffice opens PDFs in Draw, which has no
+   text-document export, so offering DOCX here would guarantee a failure. */
+function getFormatOptions(category, ext) {
+  if (ext === 'pdf') return ['txt'];
+  return FORMAT_OPTIONS[category] || [];
+}
+
+function getDefaultOutputFormat(category, ext) {
+  const opts = getFormatOptions(category, ext);
+  // Pick first option that isn't the same as the input extension
+  return opts.find(f => f !== ext) || opts[0] || '';
+}
+
+function showToast(msg, type = 'info', ms = 3500) {
+  const container = document.getElementById('toast-container');
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  container.appendChild(el);
+  // Trigger transition
+  requestAnimationFrame(() => { requestAnimationFrame(() => el.classList.add('show')); });
+  setTimeout(() => {
+    el.classList.remove('show');
+    setTimeout(() => el.remove(), 350);
+  }, ms);
+}
+
+function updateQueueBadge() {
+  const pending = state.jobs.filter(
+    j => j.status === 'pending' || ACTIVE_STATUSES.includes(j.status)
+  ).length;
+  const badge = document.getElementById('queue-badge');
+  if (pending > 0) {
+    badge.textContent = pending;
+    badge.style.display = 'inline-flex';
+  } else {
+    badge.style.display = 'none';
+  }
+}
+
+// ── Navigation ─────────────────────────────────────────
+function navigateTo(page) {
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+  const pageEl = document.getElementById(`page-${page}`);
+  const navEl  = document.getElementById(`nav-${page}`);
+  if (pageEl) pageEl.classList.add('active');
+  if (navEl)  navEl.classList.add('active');
+  state.currentPage = page;
+
+  if (page === 'engines') loadEngineStatus();
+}
+
+document.querySelectorAll('.nav-item').forEach(el => {
+  el.addEventListener('click', (e) => {
+    e.preventDefault();
+    navigateTo(el.dataset.page);
+  });
+});
+
+// ── File Handling ───────────────────────────────────────
+function handleFilePaths(paths) {
+  const newFiles = [];
+  for (const path of paths) {
+    const { name, ext } = parsePath(path);
+    const category = getCategory(ext);
+    if (category === 'unknown') {
+      showToast(`Unsupported file: ${name}`, 'warning');
+      continue;
+    }
+    // Avoid duplicates
+    if (state.files.some(f => f.path === path)) continue;
+
+    newFiles.push({
+      id:           uuid(),
+      path,
+      name,
+      ext,
+      category,
+      outputFormat: getDefaultOutputFormat(category, ext),
+      quality:      state.defaultQuality,
+    });
+  }
+
+  if (newFiles.length === 0) return;
+  state.files.push(...newFiles);
+  renderFileList();
+
+  // If on a different page, navigate to Convert
+  if (state.currentPage !== 'convert') navigateTo('convert');
+}
+
+// ── File List Rendering ─────────────────────────────────
+function renderFileList() {
+  const wrap  = document.getElementById('file-list-wrap');
+  const list  = document.getElementById('file-list');
+  const actions = document.getElementById('convert-actions');
+  const countLabel = document.getElementById('file-count-label');
+
+  if (state.files.length === 0) {
+    wrap.style.display   = 'none';
+    actions.style.display = 'none';
+    return;
+  }
+
+  wrap.style.display    = 'block';
+  actions.style.display = 'flex';
+  countLabel.textContent = state.files.length;
+  list.innerHTML = '';
+
+  for (const file of state.files) {
+    list.appendChild(buildFileItem(file));
+  }
+}
+
+function buildFileItem(file) {
+  const formats = getFormatOptions(file.category, file.ext);
+  const icon    = CATEGORY_ICONS[file.category];
+  const div     = document.createElement('div');
+  div.className  = 'file-item';
+  div.dataset.id = file.id;
+
+  const safeName = esc(file.name);
+
+  // Images and video both map this onto real encoder quality. Audio targets use
+  // format-appropriate defaults instead, so no slider there.
+  const showQuality = file.category === 'image' || file.category === 'video';
+
+  const qualityControls = showQuality ? `
+    <div class="quality-mini-wrap">
+      <input type="range" class="quality-mini" min="1" max="100" value="${Number(file.quality)}" aria-label="Quality for ${safeName}">
+      <span class="quality-mini-val">${Number(file.quality)}</span>
+    </div>
+  ` : '';
+
+  div.innerHTML = `
+    <div class="file-item-icon">${icon}</div>
+    <div class="file-item-info">
+      <div class="file-item-name" title="${safeName}">${safeName}</div>
+      <div class="file-item-meta">${esc(file.ext.toUpperCase())} · ${esc(file.category)}</div>
+    </div>
+    <div class="file-item-controls">
+      <select class="format-select" aria-label="Output format for ${safeName}">
+        ${formats.map(f => `<option value="${esc(f)}"${f === file.outputFormat ? ' selected' : ''}>${esc(f.toUpperCase())}</option>`).join('')}
+      </select>
+      ${qualityControls}
+    </div>
+    <button class="remove-file-btn" aria-label="Remove ${safeName}">
+      <svg viewBox="0 0 20 20" fill="currentColor" width="14" height="14">
+        <path fill-rule="evenodd" d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z" clip-rule="evenodd"/>
+      </svg>
+    </button>
+  `;
+
+  div.querySelector('.format-select').addEventListener('change', (e) => {
+    file.outputFormat = e.target.value;
+  });
+
+  const qualityInput = div.querySelector('.quality-mini');
+  if (qualityInput) {
+    qualityInput.addEventListener('input', (e) => {
+      file.quality = parseInt(e.target.value, 10);
+      div.querySelector('.quality-mini-val').textContent = file.quality;
+    });
+  }
+
+  div.querySelector('.remove-file-btn').addEventListener('click', () => {
+    state.files = state.files.filter(f => f.id !== file.id);
+    renderFileList();
+  });
+
+  return div;
+}
+
+// ── Queue Rendering ─────────────────────────────────────
+const STATUS_LABELS = {
+  pending: 'Pending', converting: 'Converting…', ocr: 'Reading text…',
+  done: 'Done', error: 'Error',
+};
+
+// Statuses that mean work is still in flight.
+const ACTIVE_STATUSES = ['converting', 'ocr'];
+
+async function openContainingFolder(filePath) {
+  const folder = filePath.substring(0, Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\')));
+  try { await invoke('open_folder', { path: folder }); }
+  catch (err) { showToast(`Could not open folder: ${err}`, 'error'); }
+}
+
+function buildQueueItem(job) {
+  const div = document.createElement('div');
+  div.className  = `queue-item status-${job.status}`;
+  div.id         = `job-${job.id}`;
+  div.dataset.status = job.status;
+
+  const inputName = esc(parsePath(job.inputPath).name);
+  const labels = STATUS_LABELS;
+  const pct    = Math.round(job.percent || 0);
+  const isFull = job.status === 'done' || job.status === 'error';
+
+  const openFolder = job.status === 'done' && job.outputPath
+    ? `<button class="btn-ghost btn-xs open-folder-btn" data-path="${esc(job.outputPath)}">Open Folder</button>`
+    : '';
+
+  const errorMsg = job.status === 'error' && job.error
+    ? `<div class="job-error" title="${esc(job.error)}">${esc(job.error)}</div>`
+    : '';
+
+  div.innerHTML = `
+    <div class="job-file-info">
+      <div class="job-name" title="${inputName}">${inputName}</div>
+      <div class="job-format">→ ${esc((job.outputFormat || '').toUpperCase())}<span class="job-detail"></span></div>
+      ${errorMsg}
+    </div>
+    <div class="job-progress-wrap">
+      <div class="progress-track">
+        <div class="progress-bar ${isFull ? 'full' : ''}" style="width:${pct}%"></div>
+      </div>
+      <span class="job-percent">${pct}%</span>
+    </div>
+    <div class="job-status-col">
+      <span class="status-badge ${esc(job.status)}">${esc(labels[job.status] || job.status)}</span>
+      ${openFolder}
+    </div>
+  `;
+
+  div.querySelector('.open-folder-btn')?.addEventListener('click', (e) => {
+    openContainingFolder(e.target.dataset.path);
+  });
+
+  return div;
+}
+
+/* Update the existing node in place rather than replacing it.
+   Rebuilding the element on every progress tick restarted its slide-in
+   animation twice a second — that was the visible twitching — and reset the
+   progress bar's width transition so it jumped instead of sliding. */
+function updateJobUI(job) {
+  const el = document.getElementById(`job-${job.id}`);
+
+  if (!el) {
+    document.getElementById('queue-empty')?.remove();
+    document.getElementById('queue-list').prepend(buildQueueItem(job));
+    updateQueueBadge();
+    return;
+  }
+
+  const pct    = Math.round(job.percent || 0);
+  const isFull = job.status === 'done' || job.status === 'error';
+
+  // Hot path: runs on every progress event, touches only what changed.
+  const bar = el.querySelector('.progress-bar');
+  bar.style.width = `${pct}%`;
+  bar.classList.toggle('full', isFull);
+  el.querySelector('.job-percent').textContent = `${pct}%`;
+
+  // Long OCR jobs report "12 / 1200 pages" so a slow run reads as progress
+  // rather than as a hang.
+  const detailEl = el.querySelector('.job-detail');
+  if (detailEl) detailEl.textContent = job.detail ? ` · ${job.detail}` : '';
+
+  // Styling changes only on a status transition (a few times per job).
+  const statusChanged = el.dataset.status !== job.status;
+  if (statusChanged) {
+    el.dataset.status = job.status;
+
+    el.classList.remove(
+    'status-pending', 'status-converting', 'status-ocr', 'status-done', 'status-error'
+  );
+    el.classList.add(`status-${job.status}`);
+
+    const badge = el.querySelector('.status-badge');
+    badge.className   = `status-badge ${job.status}`;
+    badge.textContent = STATUS_LABELS[job.status] || job.status;
+  }
+
+  // Checked on every call, not just on transition: the backend reports "done"
+  // at 100% before convert_file returns, so outputPath and error arrive after
+  // the status has already changed.
+  if (job.status === 'done' && job.outputPath && !el.querySelector('.open-folder-btn')) {
+    const btn = document.createElement('button');
+    btn.className   = 'btn-ghost btn-xs open-folder-btn';
+    btn.textContent = 'Open Folder';
+    btn.addEventListener('click', () => openContainingFolder(job.outputPath));
+    el.querySelector('.job-status-col').appendChild(btn);
+  }
+
+  if (job.status === 'error' && job.error && !el.querySelector('.job-error')) {
+    const msg = document.createElement('div');
+    msg.className   = 'job-error';
+    msg.title       = job.error;
+    msg.textContent = job.error;
+    el.querySelector('.job-file-info').appendChild(msg);
+  }
+
+  if (statusChanged) updateQueueBadge();
+}
+
+// ── Conversion Logic ────────────────────────────────────
+async function convertAll() {
+  if (state.files.length === 0) return;
+
+  // Build jobs from current file list
+  const jobs = state.files.map(file => ({
+    id:           uuid(),
+    inputPath:    file.path,
+    outputFormat: file.outputFormat,
+    quality:      file.quality,
+    status:       'pending',
+    percent:      0,
+    error:        null,
+    outputPath:   null,
+  }));
+
+  // Add to global jobs
+  jobs.forEach(j => state.jobs.unshift(j));
+
+  // Clear file list and navigate to queue
+  state.files = [];
+  renderFileList();
+  navigateTo('queue');
+
+  // Initial render for all new jobs
+  jobs.forEach(j => updateJobUI(j));
+
+  // Run sequentially (simple; can parallelise later)
+  for (const job of jobs) {
+    await runConversion(job);
+  }
+}
+
+async function runConversion(job) {
+  job.status  = 'converting';
+  job.percent = 0;
+  updateJobUI(job);
+
+  try {
+    const outputPath = await invoke('convert_file', {
+      input:        job.inputPath,
+      outputFormat: job.outputFormat,
+      outputDir:    state.outputFolder || null,
+      quality:      job.quality,
+      jobId:        job.id,
+      ocrLang:      state.ocrLang,
+    });
+    job.status     = 'done';
+    job.percent    = 100;
+    job.outputPath = outputPath;
+    showToast(`✅ ${parsePath(job.inputPath).name} converted!`, 'success');
+  } catch (err) {
+    job.status = 'error';
+    job.error  = String(err);
+    showToast(`❌ ${parsePath(job.inputPath).name}: ${err}`, 'error', 5000);
+  }
+
+  updateJobUI(job);
+}
+
+// ── Engine Status ───────────────────────────────────────
+async function loadEngineStatus() {
+  const grid = document.getElementById('engines-grid');
+  grid.innerHTML = '<div class="engines-loading">Checking installed engines…</div>';
+
+  try {
+    const status = await invoke('get_engine_status');
+    state.engineStatus = status;
+    renderEnginesGrid(status);
+
+    const missingCount = ENGINE_INFO.filter(e => !status[e.key]).length;
+    const badge = document.getElementById('engines-badge');
+    if (missingCount > 0) {
+      badge.textContent = missingCount;
+      badge.style.display = 'inline-flex';
+    } else {
+      badge.style.display = 'none';
+    }
+  } catch (err) {
+    grid.innerHTML = `<div class="engines-loading" style="color:var(--danger)">Failed to check engines: ${err}</div>`;
+  }
+}
+
+function renderEnginesGrid(status) {
+  const grid = document.getElementById('engines-grid');
+  grid.innerHTML = '';
+
+  for (const engine of ENGINE_INFO) {
+    const found = !!status[engine.key];
+    const path  = status[`${engine.key}_path`] || '';
+
+    const card = document.createElement('div');
+    card.className = `engine-card ${found ? 'found' : 'missing'}`;
+
+    card.innerHTML = `
+      <div class="engine-header">
+        <span class="engine-emoji">${engine.icon}</span>
+        <div class="engine-name-wrap">
+          <div class="engine-name">${engine.name}</div>
+          <div class="engine-status-badge ${found ? 'found' : 'missing'}">
+            ${found ? '✅ Installed' : '❌ Not installed'}
+          </div>
+        </div>
+      </div>
+      <div class="engine-desc">${engine.description}</div>
+      ${found && path ? `<div class="engine-formats" style="font-size:10.5px;color:var(--t3);font-family:monospace">${esc(path)}</div>` : ''}
+      <div class="engine-formats">${engine.formats}</div>
+      ${!found
+        ? `<a class="engine-install-btn" data-url="${esc(engine.installUrl)}" href="#">Download &amp; Install →</a>`
+        : ''
+      }
+    `;
+
+    card.querySelector('.engine-install-btn')?.addEventListener('click', async (e) => {
+      e.preventDefault();
+      try { await invoke('open_url', { url: e.target.dataset.url }); }
+      catch { /* best effort */ }
+    });
+
+    grid.appendChild(card);
+  }
+}
+
+// ── Drag-and-Drop (Tauri events) ────────────────────────
+async function setupDragDrop() {
+  const dropZone = document.getElementById('drop-zone');
+
+  // Visual feedback from HTML5 events (no real paths here in Tauri)
+  dropZone.addEventListener('dragover',  (e) => { e.preventDefault(); dropZone.classList.add('drag-over'); });
+  dropZone.addEventListener('dragleave', ()  => dropZone.classList.remove('drag-over'));
+  dropZone.addEventListener('drop',      (e) => { e.preventDefault(); dropZone.classList.remove('drag-over'); });
+
+  // Actual file paths come from Tauri's drag-drop event
+  await listen('tauri://drag-drop', (event) => {
+    dropZone.classList.remove('drag-over');
+    const paths = event.payload?.paths || [];
+    if (paths.length > 0) handleFilePaths(paths);
+  });
+
+  await listen('tauri://drag', () => {
+    dropZone.classList.add('drag-over');
+  });
+
+  await listen('tauri://drag-cancelled', () => {
+    dropZone.classList.remove('drag-over');
+  });
+}
+
+// ── Output Folder ───────────────────────────────────────
+async function pickOutputFolder() {
+  try {
+    const folder = await invoke('pick_output_folder');
+    if (folder) {
+      state.outputFolder = folder;
+      updateOutputFolderUI();
+    }
+  } catch (err) {
+    showToast(`Could not pick folder: ${err}`, 'error');
+  }
+}
+
+function resetOutputFolder() {
+  state.outputFolder = null;
+  updateOutputFolderUI();
+  showToast('Output folder reset to same as input', 'info');
+}
+
+function updateOutputFolderUI() {
+  const displayText = state.outputFolder || 'Same folder as input';
+  document.getElementById('output-folder-display').textContent   = displayText;
+  document.getElementById('settings-output-path').textContent    = state.outputFolder || 'Same as input file';
+}
+
+// ── Wire Up Buttons ─────────────────────────────────────
+document.getElementById('browse-btn').addEventListener('click', async () => {
+  try {
+    const paths = await invoke('pick_files');
+    if (paths && paths.length > 0) handleFilePaths(paths);
+  } catch (err) {
+    showToast(`Could not open file picker: ${err}`, 'error');
+  }
+});
+
+document.getElementById('add-more-btn').addEventListener('click', async () => {
+  try {
+    const paths = await invoke('pick_files');
+    if (paths && paths.length > 0) handleFilePaths(paths);
+  } catch (err) {
+    showToast(`Could not open file picker: ${err}`, 'error');
+  }
+});
+
+document.getElementById('clear-all-btn').addEventListener('click', () => {
+  state.files = [];
+  renderFileList();
+});
+
+document.getElementById('convert-all-btn').addEventListener('click', convertAll);
+
+document.getElementById('change-output-btn').addEventListener('click', pickOutputFolder);
+
+document.getElementById('refresh-engines-btn').addEventListener('click', () => {
+  loadEngineStatus();
+  // Installing Tesseract changes the available languages too.
+  loadOcrLanguages();
+});
+
+// Settings
+document.getElementById('settings-change-output').addEventListener('click', pickOutputFolder);
+document.getElementById('settings-reset-output').addEventListener('click', resetOutputFolder);
+
+const qualitySlider  = document.getElementById('quality-slider');
+const qualityDisplay = document.getElementById('quality-display');
+qualitySlider.addEventListener('input', () => {
+  state.defaultQuality = parseInt(qualitySlider.value, 10);
+  qualityDisplay.textContent = state.defaultQuality;
+  // Update quality on existing unsent files
+  state.files
+    .filter(f => f.category === 'image' || f.category === 'video')
+    .forEach(f => { f.quality = state.defaultQuality; });
+});
+
+// ── Progress events from Rust ───────────────────────────
+async function setupProgressListener() {
+  await listen('conversion-progress', (event) => {
+    const { jobId, percent, status, detail } = event.payload;
+    const job = state.jobs.find(j => j.id === jobId);
+    if (job && ACTIVE_STATUSES.includes(job.status)) {
+      job.percent = percent;
+      job.status  = status || 'converting';
+      job.detail  = detail || null;
+      updateJobUI(job);
+    }
+  });
+}
+
+// ── OCR Languages ───────────────────────────────────────
+async function loadOcrLanguages() {
+  const select = document.getElementById('ocr-lang-select');
+  const hint   = document.getElementById('ocr-lang-hint');
+
+  let langs = [];
+  try { langs = await invoke('get_ocr_languages'); }
+  catch { langs = []; }
+
+  // "osd" is orientation detection, not a readable language.
+  state.ocrLanguages = (langs || []).filter(l => l !== 'osd');
+
+  if (state.ocrLanguages.length === 0) {
+    select.innerHTML = '<option value="eng">English</option>';
+    select.disabled  = true;
+    hint.textContent = 'Tesseract is not installed — see the Engines page.';
+    return;
+  }
+
+  select.disabled  = false;
+  select.innerHTML = state.ocrLanguages
+    .map(code => `<option value="${esc(code)}">${esc(OCR_LANG_NAMES[code] || code)}</option>`)
+    .join('');
+
+  // Keep the current choice if it survived, otherwise fall back sensibly.
+  if (!state.ocrLanguages.includes(state.ocrLang)) {
+    state.ocrLang = state.ocrLanguages.includes('eng') ? 'eng' : state.ocrLanguages[0];
+  }
+  select.value = state.ocrLang;
+
+  hint.textContent = state.ocrLanguages.length === 1
+    ? 'Only one language pack installed. Add more .traineddata files to Tesseract\'s tessdata folder.'
+    : `${state.ocrLanguages.length} language packs installed.`;
+}
+
+document.getElementById('ocr-lang-select').addEventListener('change', (e) => {
+  state.ocrLang = e.target.value;
+});
+
+// ── Init ─────────────────────────────────────────────────
+async function init() {
+  await setupDragDrop();
+  await setupProgressListener();
+
+  // Check engines in background (badge update)
+  try {
+    const status = await invoke('get_engine_status');
+    state.engineStatus = status;
+    const missing = ENGINE_INFO.filter(e => !status[e.key]).length;
+    if (missing > 0) {
+      const badge = document.getElementById('engines-badge');
+      badge.textContent   = missing;
+      badge.style.display = 'inline-flex';
+    }
+  } catch {
+    // silently ignore — engines page will show error when visited
+  }
+
+  updateOutputFolderUI();
+  await loadOcrLanguages();
+}
+
+init().catch(console.error);
