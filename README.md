@@ -57,6 +57,8 @@ Ultimate Converter is the bridge: a drag-and-drop desktop app that acts as an **
 | **Markup** | MD, HTML, TXT | PDF, DOCX, TXT | Pandoc + LibreOffice |
 | **PDF (text layer)** | PDF | TXT | Poppler |
 | **PDF (scanned)** | PDF | TXT | Poppler + Tesseract OCR |
+| **E-books** | EPUB, MOBI, AZW3, FB2, CBZ, LIT | EPUB, MOBI, AZW3, PDF, TXT, DOCX | Calibre |
+| **Archives** | ZIP, RAR, 7z, TAR, GZ, ISO, CAB | ZIP, 7z, TAR | 7-Zip |
 
 ---
 
@@ -165,18 +167,28 @@ The Engines page and the converter share one lookup implementation, so the UI ca
 
 ## Installation
 
-### Prerequisites
+### Included — nothing to install
 
-Ultimate Converter is an orchestration layer, so it needs the engines it drives. **Install only what you need** — each is optional and detected at runtime.
+The installer ships **ImageMagick, Poppler and 7-Zip** (~56 MB), so images,
+archives and PDF-to-text work on a clean machine with no setup at all.
+
+### Optional — install only what you need
+
+The heavyweights stay external: bundling them would push the installer past a
+gigabyte to convert one PNG. Each is detected at runtime, and the Engines page
+shows what is present and where it was found.
 
 | Engine | Unlocks | Install |
 | --- | --- | --- |
 | [FFmpeg](https://www.gyan.dev/ffmpeg/builds/) | Video & audio | `winget install Gyan.FFmpeg` |
-| [ImageMagick](https://imagemagick.org/script/download.php) | Images | `winget install ImageMagick.ImageMagick` |
 | [LibreOffice](https://www.libreoffice.org/download/) | Office docs → PDF | `winget install TheDocumentFoundation.LibreOffice` |
-| [Pandoc](https://pandoc.org/installing.html) | Markdown & HTML | `winget install JohnMacFarlane.Pandoc` |
-| [Poppler](https://github.com/oschwartz10612/poppler-windows/releases) | PDF → text | `winget install oschwartz10612.Poppler` |
+| [Calibre](https://calibre-ebook.com/download_windows) | E-books | `winget install calibre.calibre` |
 | [Tesseract](https://github.com/UB-Mannheim/tesseract/wiki) | Scanned PDFs (OCR) | `winget install UB-Mannheim.TesseractOCR` |
+| [Pandoc](https://pandoc.org/installing.html) | Markdown & HTML | `winget install JohnMacFarlane.Pandoc` |
+
+> Engines keep their own licences, some of them copyleft. See
+> [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) — it also explains why the
+> app's MIT licence is unaffected.
 
 > **OCR languages:** Tesseract ships with English only. Drop additional `.traineddata` files from [tessdata](https://github.com/tesseract-ocr/tessdata) into `%LOCALAPPDATA%\UltimateConverter\tessdata` — no administrator rights needed — then hit **Refresh** on the Engines page.
 
@@ -188,6 +200,16 @@ Requires [Node.js](https://nodejs.org/) and [Rust](https://rustup.rs/).
 git clone https://github.com/karimvshade-a11y/ultimate-converter.git
 cd ultimate-converter
 npm install
+```
+
+Fetch the engines that go inside the installer — they are not committed, since
+56 MB of binaries would live in every clone forever:
+
+```powershell
+.\scripts\fetch-engines.ps1
+```
+
+```bash
 npm run tauri dev      # development
 npm run tauri build    # production installer
 ```
@@ -206,10 +228,14 @@ Covers collision-safe output paths (including the same-format case that would ot
 
 Ultimate Converter already covers images, video, audio, office documents, markup, and scanned PDFs. The plan is to keep adding engines behind the same router.
 
+**Done**
+
+- [x] **Cancel** — cooperative, so a cancelled OCR run keeps the pages it already read
+- [x] **E-books and archives** — Calibre and 7-Zip
+- [x] **Bundled engines** — images, archives and PDF text work with zero setup
+
 **Next up**
 
-- [ ] **Cancel button** — pages and frames are natural checkpoints, so a cancelled OCR job can keep the text recognised so far
-- [ ] **Bundled engines as Tauri sidecars** — remove the install wall for non-technical users
 - [ ] **Parallel conversions** — the queue is currently sequential
 - [ ] **Persistent queue and settings** across restarts
 
@@ -217,10 +243,8 @@ Ultimate Converter already covers images, video, audio, office documents, markup
 
 | Category | Engine | Formats |
 | --- | --- | --- |
-| Archives | 7-Zip CLI / libarchive | `.zip` `.7z` `.rar` `.tar.gz` `.iso` |
 | Vector & CAD | Inkscape CLI / FreeCAD | `.svg` `.eps` `.dxf` `.dwg` |
 | 3D models | Assimp / Blender CLI | `.obj` `.stl` `.fbx` `.gltf` |
-| E-books | Calibre `ebook-convert` | `.epub` `.mobi` `.azw3` |
 | Fonts | FontForge CLI | `.ttf` `.otf` `.woff2` |
 | Data | DuckDB / Polars | `.csv` `.json` `.parquet` `.sqlite` |
 

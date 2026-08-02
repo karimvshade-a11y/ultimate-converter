@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "ultimate-converter",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.karim40.ultimate-converter",
   "build": {
     "frontendDist": "../src"
@@ -23,6 +23,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": [
+      "engines/magick.exe",
+      "engines/7z.exe",
+      "engines/7z.dll",
+      "engines/poppler/*"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

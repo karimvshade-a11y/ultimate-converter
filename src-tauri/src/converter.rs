@@ -28,6 +28,34 @@ pub enum ConverterError {
 /// Must match `identifier` in tauri.conf.json — it names the app's data folder.
 pub const APP_IDENTIFIER: &str = "com.karim40.ultimate-converter";
 
+// ── Bundled engines ───────────────────────────────────────
+
+/// Where the engines shipped with the installer live, set once at startup.
+static BUNDLED_ENGINES: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_bundled_engines_dir(dir: PathBuf) {
+    let _ = BUNDLED_ENGINES.set(dir);
+}
+
+/// In a dev build nothing has been bundled yet, so fall back to the folder in
+/// the source tree that the bundler will later copy.
+const DEV_ENGINES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/engines");
+
+/// Resolve a path inside the bundled engines directory, if it exists.
+fn bundled(relative: &str) -> Option<String> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = BUNDLED_ENGINES.get() {
+        roots.push(dir.clone());
+    }
+    roots.push(PathBuf::from(DEV_ENGINES_DIR));
+
+    roots
+        .into_iter()
+        .map(|root| root.join(relative))
+        .find(|p| p.exists())
+        .map(|p| p.to_string_lossy().to_string())
+}
+
 // ── Cancellation ──────────────────────────────────────────
 
 /// Cooperative cancellation for a running job.
@@ -517,6 +545,38 @@ mod engine_tests {
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
+    /// The bundled engines are fetched rather than committed, so a partial or
+    /// missing bundle must be loud — an installer built without them would
+    /// silently ship an app that only works on machines that already have the
+    /// engines installed.
+    #[test]
+    fn bundled_engine_set_is_complete_when_present() {
+        let expected = [
+            "magick.exe",
+            "7z.exe",
+            "7z.dll",
+            "poppler/pdftotext.exe",
+            "poppler/pdftoppm.exe",
+            "poppler/pdfinfo.exe",
+        ];
+
+        if !Path::new(DEV_ENGINES_DIR).exists() {
+            eprintln!(
+                "  engines not fetched — run scripts/fetch-engines.ps1 before building a release"
+            );
+            return;
+        }
+
+        for rel in expected {
+            assert!(
+                bundled(rel).is_some(),
+                "bundled engine missing: {} (run scripts/fetch-engines.ps1)",
+                rel
+            );
+        }
+        eprintln!("  bundled engines: all {} present", expected.len());
+    }
+
     #[test]
     fn user_tessdata_dir_is_only_used_when_it_holds_languages() {
         match user_tessdata_dir() {
@@ -753,6 +813,8 @@ fn find_engine(candidates: &[&str], fallback_paths: &[&str]) -> Option<String> {
 // can never disagree with what the converter actually finds.
 
 pub fn find_imagemagick() -> Option<String> {
+    // A system install wins, so a user's own newer ImageMagick is respected;
+    // the bundled copy guarantees the app still works with nothing installed.
     find_engine(
         &["magick", "convert"],
         &[
@@ -761,6 +823,7 @@ pub fn find_imagemagick() -> Option<String> {
             r"C:\Program Files\ImageMagick-7.1.1-Q16\magick.exe",
         ],
     )
+    .or_else(|| bundled("magick.exe"))
 }
 
 pub fn find_ffmpeg() -> Option<String> {
@@ -820,13 +883,14 @@ pub fn find_pdftotext() -> Option<String> {
         .or_else(|| {
             find_engine(&["pdftotext"], &[r"C:\Program Files\Git\mingw64\bin\pdftotext.exe"])
         })
+        .or_else(|| bundled("poppler/pdftotext.exe"))
 }
 
 /// Reports page count, so OCR progress can be a real fraction.
 pub fn find_pdfinfo() -> Option<String> {
-    find_winget_poppler("pdfinfo.exe").or_else(|| {
-        find_engine(&["pdfinfo"], &[r"C:\Program Files\poppler\bin\pdfinfo.exe"])
-    })
+    find_winget_poppler("pdfinfo.exe")
+        .or_else(|| find_engine(&["pdfinfo"], &[r"C:\Program Files\poppler\bin\pdfinfo.exe"]))
+        .or_else(|| bundled("poppler/pdfinfo.exe"))
 }
 
 /// Renders PDF pages to images — the first half of the OCR pipeline.
@@ -840,6 +904,7 @@ pub fn find_pdftoppm() -> Option<String> {
             ],
         )
     })
+    .or_else(|| bundled("poppler/pdftoppm.exe"))
 }
 
 /// A user-writable language directory, so adding a language pack does not
@@ -945,6 +1010,7 @@ pub fn find_7zip() -> Option<String> {
             r"C:\Program Files (x86)\7-Zip\7z.exe",
         ],
     )
+    .or_else(|| bundled("7z.exe"))
 }
 
 /// Calibre's CLI converter. The GUI installer does not add it to PATH.

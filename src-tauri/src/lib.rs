@@ -356,6 +356,15 @@ pub fn run() {
     converter::clean_stale_scratch_dirs();
 
     tauri::Builder::default()
+        .setup(|app| {
+            // Engines shipped with the installer, so a fresh machine converts
+            // images, archives and PDFs with nothing else installed.
+            use tauri::Manager;
+            if let Ok(dir) = app.path().resource_dir() {
+                converter::set_bundled_engines_dir(dir.join("engines"));
+            }
+            Ok(())
+        })
         .manage(JobRegistry::default())
         .invoke_handler(tauri::generate_handler![
             pick_files,
