@@ -10,12 +10,17 @@ const IMAGE_EXTS    = new Set(['png','jpg','jpeg','webp','tiff','tif','bmp','gif
 const VIDEO_EXTS    = new Set(['mp4','mkv','mov','avi','webm','m4v','flv','wmv','3gp','ts']);
 const AUDIO_EXTS    = new Set(['mp3','wav','flac','aac','ogg','m4a','wma','opus','ape']);
 const DOCUMENT_EXTS = new Set(['docx','doc','xlsx','xls','pptx','ppt','odt','ods','odp','pdf','rtf','txt','md','html']);
+const EBOOK_EXTS    = new Set(['epub','mobi','azw','azw3','fb2','lit','pdb','cbz','cbr','lrf']);
+const ARCHIVE_EXTS  = new Set(['zip','7z','rar','tar','gz','tgz','bz2','xz','iso','cab','wim']);
 
 const FORMAT_OPTIONS = {
   image:    ['webp','png','jpg','tiff','bmp','gif'],
   video:    ['mp4','mkv','mov','avi','webm','gif'],
   audio:    ['mp3','wav','flac','aac','ogg','m4a'],
   document: ['pdf','docx','txt'],
+  ebook:    ['epub','mobi','azw3','pdf','txt','docx'],
+  // 7-Zip reads far more formats than it can write; these are the writable ones.
+  archive:  ['zip','7z','tar'],
 };
 
 /* ── Conversion options schema ──────────────────────────────
@@ -105,6 +110,16 @@ const GIF_OPTS = [
   { key: 'loop', label: 'Loop forever', type: 'toggle', default: true },
 ];
 
+// 7-Zip's -mx scale: 0 stores without compressing, 9 squeezes hardest.
+const ARCHIVE_OPTS = [
+  { key: 'level', label: 'Compression', type: 'select', default: '5', choices: [
+    { value: '0', label: 'Store (no compression)' },
+    { value: '1', label: 'Fast' },
+    { value: '5', label: 'Normal' },
+    { value: '9', label: 'Maximum (slowest)' },
+  ]},
+];
+
 const LOSSY_AUDIO_OPTS = [
   { key: 'abr', label: 'Bitrate', type: 'select', choices: AUDIO_BITRATE_CHOICES, default: '256' },
 ];
@@ -119,6 +134,12 @@ const OPTIONS_BY_FORMAT = {
 
   mp3: LOSSY_AUDIO_OPTS, aac: LOSSY_AUDIO_OPTS, m4a: LOSSY_AUDIO_OPTS, ogg: LOSSY_AUDIO_OPTS,
   flac: [], wav: [],
+
+  zip: ARCHIVE_OPTS, '7z': ARCHIVE_OPTS, tar: ARCHIVE_OPTS,
+
+  // Calibre decides layout from the target format; there is nothing useful to
+  // expose here yet.
+  epub: [], mobi: [], azw3: [],
 
   pdf: [], docx: [], txt: [],
 };
@@ -171,7 +192,8 @@ function resolveOptions(file) {
 }
 
 const CATEGORY_ICONS = {
-  image: '🖼️', video: '🎬', audio: '🎵', document: '📄', unknown: '📎',
+  image: '🖼️', video: '🎬', audio: '🎵', document: '📄',
+  ebook: '📚', archive: '🗜️', unknown: '📎',
 };
 
 const ENGINE_INFO = [
@@ -214,6 +236,22 @@ const ENGINE_INFO = [
     description: 'Extracts text from PDFs and renders their pages to images for OCR. LibreOffice cannot do either — it opens PDFs in Draw, which has no text export.',
     formats: 'PDF → TXT · PDF → image (for OCR)',
     installUrl: 'https://github.com/oschwartz10612/poppler-windows/releases',
+  },
+  {
+    key: 'calibre',
+    name: 'Calibre',
+    icon: '📚',
+    description: 'Converts e-books between EPUB, MOBI, AZW3 and more via its ebook-convert tool. Cannot open DRM-protected books.',
+    formats: 'EPUB · MOBI · AZW3 · FB2 · CBZ → EPUB · MOBI · AZW3 · PDF · TXT',
+    installUrl: 'https://calibre-ebook.com/download_windows',
+  },
+  {
+    key: 'sevenzip',
+    name: '7-Zip',
+    icon: '🗜️',
+    description: 'Reads ZIP, RAR, 7z, TAR, ISO and more. Writes ZIP, 7z and TAR — RAR and ISO are read-only formats.',
+    formats: 'ZIP · RAR · 7z · TAR · GZ · ISO → ZIP · 7z · TAR',
+    installUrl: 'https://www.7-zip.org/download.html',
   },
   {
     key: 'tesseract',
@@ -274,6 +312,10 @@ function parsePath(path) {
 }
 
 function getCategory(ext) {
+  // E-books and archives come first: EPUB and CBZ are ZIP containers, so
+  // whichever set is checked first decides, and the specific one must win.
+  if (EBOOK_EXTS.has(ext))    return 'ebook';
+  if (ARCHIVE_EXTS.has(ext))  return 'archive';
   if (IMAGE_EXTS.has(ext))    return 'image';
   if (VIDEO_EXTS.has(ext))    return 'video';
   if (AUDIO_EXTS.has(ext))    return 'audio';

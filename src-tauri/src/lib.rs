@@ -90,6 +90,10 @@ async fn pick_files() -> Result<Vec<String>, String> {
                 // Documents
                 "docx", "doc", "xlsx", "xls", "pptx", "ppt", "odt", "ods", "odp",
                 "pdf", "rtf", "txt", "md",
+                // E-books
+                "epub", "mobi", "azw", "azw3", "fb2", "lit", "pdb", "cbz", "cbr",
+                // Archives
+                "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "iso", "cab",
             ],
         )
         .pick_files()
@@ -195,6 +199,8 @@ async fn get_engine_status() -> serde_json::Value {
     let pt = converter::find_pdftotext();
     let pp = converter::find_pdftoppm();
     let ts = converter::find_tesseract();
+    let sz = converter::find_7zip();
+    let cl = converter::find_calibre();
 
     serde_json::json!({
         "imagemagick":      im.is_some(),
@@ -211,6 +217,10 @@ async fn get_engine_status() -> serde_json::Value {
         "poppler_path":     pp.clone().or(pt),
         "tesseract":        ts.is_some(),
         "tesseract_path":   ts,
+        "sevenzip":         sz.is_some(),
+        "sevenzip_path":    sz,
+        "calibre":          cl.is_some(),
+        "calibre_path":     cl,
     })
 }
 

@@ -209,9 +209,6 @@ pub async fn convert(
 ) -> Result<(), ConverterError> {
     emit_progress(&app, &req.job_id, 0.0, "converting");
 
-    // Detect MIME type from file magic bytes
-    let mime = detect_format(&req.input)?;
-
     // Determine output extension
     let out_ext = req
         .output
@@ -219,6 +216,33 @@ pub async fn convert(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
+
+    let in_ext = req
+        .input
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    // E-books and archives are resolved by extension, and before format
+    // detection runs at all. Two reasons: the container does not identify them
+    // — EPUB, AZW3 and CBZ are all ZIP files, so magic bytes would route every
+    // one of them to the archiver — and detection outright fails for formats
+    // `infer` does not know, such as FB2 and LIT, which would reject a valid
+    // book before Calibre ever saw it.
+    if is_ebook_ext(&in_ext) {
+        convert_ebook(&app, &req).await?;
+        emit_progress(&app, &req.job_id, 100.0, "done");
+        return Ok(());
+    }
+    if is_archive_ext(&in_ext) {
+        convert_archive(&app, &req, &out_ext).await?;
+        emit_progress(&app, &req.job_id, 100.0, "done");
+        return Ok(());
+    }
+
+    // Everything else is identified by its magic bytes rather than its name.
+    let mime = detect_format(&req.input)?;
 
     // Route to correct engine
     match mime.as_str() {
@@ -436,6 +460,8 @@ mod engine_tests {
             ("pdftotext", find_pdftotext()),
             ("pdftoppm",  find_pdftoppm()),
             ("tesseract", find_tesseract()),
+            ("7-zip",     find_7zip()),
+            ("calibre",   find_calibre()),
         ] {
             if let Some(path) = found {
                 assert!(
@@ -449,6 +475,46 @@ mod engine_tests {
                 eprintln!("{:>10}: not installed", name);
             }
         }
+    }
+
+    /// EPUB, AZW3 and CBZ are ZIP containers, so classification cannot be left
+    /// to the container type — an e-book must never be treated as an archive.
+    #[test]
+    fn zip_based_ebooks_are_classified_as_books_not_archives() {
+        for ext in ["epub", "azw3", "cbz", "mobi", "fb2"] {
+            assert!(is_ebook_ext(ext), "{} should be an e-book", ext);
+            assert!(!is_archive_ext(ext), "{} must not be treated as an archive", ext);
+        }
+        for ext in ["zip", "7z", "rar", "tar", "iso"] {
+            assert!(is_archive_ext(ext), "{} should be an archive", ext);
+            assert!(!is_ebook_ext(ext), "{} must not be treated as an e-book", ext);
+        }
+    }
+
+    /// Formats `infer` cannot identify must still reach their engine. Detection
+    /// runs after the extension checks precisely so FB2 and LIT are not
+    /// rejected before Calibre sees them.
+    #[test]
+    fn formats_unknown_to_magic_byte_detection_still_route() {
+        let scratch = std::env::temp_dir().join("uc-route-test");
+        let _ = std::fs::create_dir_all(&scratch);
+        let book = scratch.join("sample.fb2");
+        std::fs::write(&book, b"<?xml version=\"1.0\"?><FictionBook/>").unwrap();
+
+        // Magic bytes never identify this as a book: detection either fails
+        // outright or reports the generic container type it happens to use.
+        let detected = detect_format(&book).ok();
+        eprintln!("  fb2 detected as: {:?}", detected);
+        assert_ne!(
+            detected.as_deref(),
+            Some("application/epub+zip"),
+            "detection must not be what classifies an e-book"
+        );
+
+        // The extension is what routes it, and it does so before detection runs.
+        assert!(is_ebook_ext("fb2"));
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]
@@ -465,6 +531,163 @@ mod engine_tests {
             None => eprintln!("  tessdata: no user directory"),
         }
     }
+}
+
+// ── E-books (Calibre) ─────────────────────────────────────
+
+fn is_ebook_ext(ext: &str) -> bool {
+    matches!(ext, "epub" | "mobi" | "azw" | "azw3" | "fb2" | "lit" | "pdb" | "cbz" | "cbr" | "lrf")
+}
+
+async fn convert_ebook(
+    app: &tauri::AppHandle,
+    req: &ConversionRequest,
+) -> Result<(), ConverterError> {
+    let ebook_convert = find_calibre().ok_or_else(|| {
+        ConverterError::EngineNotFound(
+            "Calibre, whose ebook-convert tool handles EPUB, MOBI and AZW3".into(),
+        )
+    })?;
+
+    emit_progress(app, &req.job_id, 20.0, "converting");
+
+    // ebook-convert writes exactly the path it is given, so the collision-safe
+    // output name is preserved.
+    let mut cmd = Command::new(&ebook_convert);
+    cmd.arg(req.input.to_string_lossy().as_ref())
+        .arg(req.output.to_string_lossy().as_ref());
+
+    let output = run_cancellable(cmd, &req.cancel).await?;
+
+    emit_progress(app, &req.job_id, 90.0, "converting");
+
+    if !output.status.success() {
+        // Calibre reports the useful part on stdout, not stderr.
+        let detail = last_lines(&String::from_utf8_lossy(&output.stderr), 2);
+        let detail = if detail == "no error output" {
+            last_lines(&String::from_utf8_lossy(&output.stdout), 2)
+        } else {
+            detail
+        };
+        return Err(ConverterError::Failed {
+            code: output.status.code().unwrap_or(-1),
+            stderr: detail,
+        });
+    }
+
+    if !req.output.exists() {
+        return Err(ConverterError::Failed {
+            code: 0,
+            stderr: "Calibre reported success but wrote no file. The book may be DRM-protected."
+                .to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+// ── Archives (7-Zip) ──────────────────────────────────────
+
+fn is_archive_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "iso" | "cab" | "wim"
+    )
+}
+
+/// Convert one archive format to another by unpacking and repacking.
+///
+/// 7-Zip can read far more formats than it can write — RAR and ISO among them —
+/// so the writable targets are deliberately limited to ZIP, 7z and TAR.
+async fn convert_archive(
+    app: &tauri::AppHandle,
+    req: &ConversionRequest,
+    out_ext: &str,
+) -> Result<(), ConverterError> {
+    let seven_zip = find_7zip().ok_or_else(|| {
+        ConverterError::EngineNotFound("7-Zip, which reads and writes archive formats".into())
+    })?;
+
+    if !matches!(out_ext, "zip" | "7z" | "tar") {
+        return Err(ConverterError::Unsupported(format!(
+            "Archives can be written as ZIP, 7z or TAR — not .{}. \
+             7-Zip can read formats like RAR and ISO but cannot create them.",
+            out_ext
+        )));
+    }
+
+    let work_dir = scratch_dir(&req.job_id)?;
+    let result = archive_passes(app, req, &seven_zip, out_ext, &work_dir).await;
+    let _ = std::fs::remove_dir_all(&work_dir);
+    result
+}
+
+async fn archive_passes(
+    app: &tauri::AppHandle,
+    req: &ConversionRequest,
+    seven_zip: &str,
+    out_ext: &str,
+    work_dir: &Path,
+) -> Result<(), ConverterError> {
+    let unpacked = work_dir.join("unpacked");
+    std::fs::create_dir_all(&unpacked)?;
+
+    emit_progress(app, &req.job_id, 15.0, "converting");
+
+    // x preserves directory structure; e would flatten it.
+    let mut extract = Command::new(seven_zip);
+    extract.args([
+        "x",
+        req.input.to_string_lossy().as_ref(),
+        &format!("-o{}", unpacked.to_string_lossy()),
+        "-y",
+    ]);
+    let out = run_cancellable(extract, &req.cancel).await?;
+
+    if !out.status.success() {
+        return Err(ConverterError::Failed {
+            code: out.status.code().unwrap_or(-1),
+            stderr: last_lines(&String::from_utf8_lossy(&out.stdout), 3),
+        });
+    }
+
+    let is_empty = std::fs::read_dir(&unpacked)?.next().is_none();
+    if is_empty {
+        return Err(ConverterError::Failed {
+            code: 0,
+            stderr: "The archive unpacked to nothing. It may be empty, corrupt, or password-protected."
+                .to_string(),
+        });
+    }
+
+    emit_progress(app, &req.job_id, 55.0, "converting");
+
+    // -mx0 stores without compressing, -mx9 squeezes hardest.
+    let level = req.opt_choice("level", &["0", "1", "5", "9"], "5");
+
+    // Run from inside the unpacked directory and pass "*", so the archive holds
+    // the contents rather than one nested folder.
+    let mut pack = Command::new(seven_zip);
+    pack.current_dir(&unpacked).args([
+        "a",
+        &format!("-t{}", out_ext),
+        &format!("-mx{}", level),
+        req.output.to_string_lossy().as_ref(),
+        "*",
+        "-y",
+    ]);
+    let out = run_cancellable(pack, &req.cancel).await?;
+
+    emit_progress(app, &req.job_id, 92.0, "converting");
+
+    if !out.status.success() {
+        return Err(ConverterError::Failed {
+            code: out.status.code().unwrap_or(-1),
+            stderr: last_lines(&String::from_utf8_lossy(&out.stdout), 3),
+        });
+    }
+
+    Ok(())
 }
 
 // ── Format Detection ──────────────────────────────────────
@@ -712,6 +935,28 @@ pub fn list_ocr_languages() -> Vec<String> {
         .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         .map(str::to_string)
         .collect()
+}
+
+pub fn find_7zip() -> Option<String> {
+    find_engine(
+        &["7z", "7za"],
+        &[
+            r"C:\Program Files\7-Zip\7z.exe",
+            r"C:\Program Files (x86)\7-Zip\7z.exe",
+        ],
+    )
+}
+
+/// Calibre's CLI converter. The GUI installer does not add it to PATH.
+pub fn find_calibre() -> Option<String> {
+    find_engine(
+        &["ebook-convert"],
+        &[
+            r"C:\Program Files\Calibre2\ebook-convert.exe",
+            r"C:\Program Files\Calibre\ebook-convert.exe",
+            r"C:\Program Files (x86)\Calibre2\ebook-convert.exe",
+        ],
+    )
 }
 
 /// Any typesetter Pandoc can drive to produce a PDF directly.
